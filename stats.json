@@ -1,0 +1,146 @@
+{
+  "updated_at": "2026-12-19T16:12:22.782Z",
+  "duration_sec": 266.4,
+  "candidates_total": 14190,
+  "rotating_farm_dropped": 1925,
+  "candidates_tested": 14190,
+  "working_https": 252,
+  "unique_hosts": 247,
+  "unique_exit_ips": 246,
+  "single_hop": 234,
+  "fixed_nat": 18,
+  "google_ok": 110,
+  "gemini_ok": 110,
+  "countries_count": 57,
+  "protocols": {
+    "socks5": 141,
+    "socks4": 2,
+    "http": 109
+  },
+  "countries": {
+    "US": 18,
+    "CA": 2,
+    "GT": 1,
+    "DE": 7,
+    "FR": 3,
+    "NL": 21,
+    "MX": 11,
+    "JP": 4,
+    "HK": 6,
+    "CO": 7,
+    "CZ": 2,
+    "RU": 16,
+    "SG": 4,
+    "ID": 34,
+    "UA": 9,
+    "LV": 1,
+    "MN": 2,
+    "CL": 3,
+    "ZA": 2,
+    "TH": 7,
+    "HU": 2,
+    "KZ": 1,
+    "AR": 1,
+    "PL": 4,
+    "GB": 3,
+    "PH": 6,
+    "MK": 1,
+    "IN": 7,
+    "VN": 5,
+    "SE": 2,
+    "QA": 1,
+    "MG": 6,
+    "AM": 1,
+    "PA": 1,
+    "BR": 7,
+    "RO": 3,
+    "PE": 1,
+    "KG": 2,
+    "KE": 4,
+    "KR": 1,
+    "AT": 2,
+    "VE": 3,
+    "EC": 2,
+    "TR": 2,
+    "CN": 8,
+    "BA": 1,
+    "IQ": 2,
+    "BD": 2,
+    "PK": 2,
+    "KM": 2,
+    "LY": 1,
+    "GP": 1,
+    "UG": 1,
+    "NP": 1,
+    "AU": 1,
+    "DO": 1,
+    "EG": 1
+  },
+  "feeds": [
+    {
+      "name": "carry_forward",
+      "ok": true,
+      "count": 410
+    },
+    {
+      "name": "maximilianfeix",
+      "ok": true,
+      "count": 305
+    },
+    {
+      "name": "proxifly",
+      "ok": true,
+      "count": 8386
+    },
+    {
+      "name": "hproxy",
+      "ok": true,
+      "count": 4427
+    },
+    {
+      "name": "proxio",
+      "ok": true,
+      "count": 2004
+    },
+    {
+      "name": "xyzs996",
+      "ok": true,
+      "count": 4609
+    },
+    {
+      "name": "litportnet",
+      "ok": true,
+      "count": 1053
+    },
+    {
+      "name": "monosans",
+      "ok": true,
+      "count": 2478
+    },
+    {
+      "name": "proxyscrape",
+      "ok": true,
+      "count": 1405
+    },
+    {
+      "name": "thordata_socks5",
+      "ok": true,
+      "count": 58
+    },
+    {
+      "name": "thordata_https",
+      "ok": true,
+      "count": 34
+    },
+    {
+      "name": "thordata_socks4",
+      "ok": true,
+      "count": 111
+    },
+    {
+      "name": "vakhov",
+      "ok": true,
+      "count": 192
+    }
+  ]
+}
