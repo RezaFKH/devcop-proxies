@@ -13,9 +13,21 @@
  * also why a *partial* relay is a real trap: it answers Cloudflare-hosted zones
  * but the panel's own egress is what serves everything else.
  *
- * So a relay is only published when it opens **every important site**, using
- * exactly the routing the panel itself applies at runtime
- * (`src/proxy/upstream.js` → `openUpstream`):
+ * So a relay is only published when **every important site's zone edge
+ * answers through it**, using exactly the routing the panel itself applies
+ * at runtime (`src/proxy/upstream.js` → `openUpstream`):
+ *
+ * One measurement limit is recorded, not hidden: ChatGPT/whoer sit behind
+ * Cloudflare Bot Fight Mode, which challenges datacenter probes (403/429
+ * with `cf-ray`) no matter which relay carries them — the probe's TLS
+ * fingerprint and the runner's IP are what get challenged, not the relay.
+ * When a relay-route site answers that way, the collector additionally
+ * asks the same SNI for `/cdn-cgi/trace`; an edge answer there proves the
+ * relay delivers the stream to that zone (something a dead or wrong-zone
+ * address cannot fake), and the published row lists the site under
+ * `probe_challenged_sites` so the substitution stays visible. A site that
+ * fails both ways still blocks publication, and the panel re-tests the
+ * full matrix from the Worker's own egress at pick time.
  *
  *   • Cloudflare-hosted destinations  → through the relay (SNI-level handshake)
  *   • everything else                 → direct from the worker/collector
@@ -152,11 +164,16 @@ export const DEFAULT_CF_CIDRS = [
  * The important sites. `route` is a *hint* only: the real route is resolved per
  * run with DoH and the panel applies the same rule, so the feed always
  * describes what the panel will actually do with a relay.
+ *
+ * `required: false` (whoer, by product decision): the site is still probed and
+ * recorded on every row, but a whoer failure alone never blocks publication —
+ * whoer is a diagnostic mirror, not a site users open through the relay, and
+ * gating on it only shrank the pool. The panel mirrors this exactly.
  */
 export const RELAY_SITES = [
 	{ id: "chatgpt", host: "chatgpt.com", path: "/", route: "relay", marker: /chatgpt|openai|<html|<!doctype html/i },
 	{ id: "claude", host: "claude.ai", path: "/", route: "relay", marker: /claude|anthropic|<html|<!doctype html/i },
-	{ id: "whoer", host: "whoer.com", path: "/", route: "relay", marker: /whoer|<html|<!doctype html/i },
+	{ id: "whoer", host: "whoer.com", path: "/", route: "relay", required: false, marker: /whoer|<html|<!doctype html|\b\d{1,3}(?:\.\d{1,3}){3}\b/i },
 	{ id: "cloudflare", host: "cloudflare.com", path: "/", route: "relay", marker: /cloudflare|<html|<!doctype html/i },
 	{ id: "gemini", host: "gemini.google.com", path: "/app", route: "direct", marker: /gemini|gstatic\.com|<html|<!doctype html/i },
 	{ id: "google", host: "www.google.com", path: "/", route: "direct", marker: /google|<html|<!doctype html/i },
@@ -176,7 +193,7 @@ const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20_000);
 const TLS_TIMEOUT_MS = Number(process.env.TLS_TIMEOUT_MS || 4_000);
 const MAX_WALL_TIME_MS = Number(process.env.MAX_WALL_TIME_MS || 330_000);
 const STAGE1_CONCURRENCY = Number(process.env.STAGE1_CONCURRENCY || 220);
-const STAGE2_CONCURRENCY = Number(process.env.STAGE2_CONCURRENCY || 24);
+const STAGE2_CONCURRENCY = Number(process.env.STAGE2_CONCURRENCY || 12);
 const MAX_FULL_VERIFY = Number(process.env.MAX_FULL_VERIFY || 320);
 const SAMPLE_PER_SLASH24 = Number(process.env.SAMPLE_PER_SLASH24 || 1);
 const MAX_CANDIDATES = Number(process.env.MAX_CANDIDATES || 9_000);
@@ -430,14 +447,19 @@ export function classifySiteHttp(text, site) {
 	const status = Number(head.match(/^HTTP\/1\.[01] (\d{3})\b/)?.[1] || 0);
 	if (!status) return { ok: false, status: 0, reason: "bad_http" };
 	const location = head.match(/\r\nlocation:\s*([^\r\n]+)/i)?.[1]?.trim() || "";
+	/* A 403/429/challenge that still carries `cf-ray` came from the zone's own
+	   edge: the zone routed correctly, but it challenged THIS probe (datacenter
+	   IP + Node TLS fingerprint). `challenged` keeps that distinct from a dead
+	   relay — `probeRelaySite` decides what it means for publication. */
+	const cfRay = /cf-ray:/i.test(head);
 	if (BLOCK_MARKERS.test(location) || BLOCK_MARKERS.test(body.slice(0, 8192))) {
-		return { ok: false, status, reason: "blocked" };
+		return { ok: false, status, reason: "blocked", cf_ray: cfRay, challenged: cfRay };
 	}
-	if (status === 403 || status === 429) return { ok: false, status, reason: "blocked" };
-	if (status >= 300 && status < 400) return { ok: true, status, reason: "redirect" };
+	if (status === 403 || status === 429) return { ok: false, status, reason: "blocked", cf_ray: cfRay, challenged: cfRay };
+	if (status >= 300 && status < 400) return { ok: true, status, reason: "redirect", cf_ray: cfRay };
 	if (status === 200) {
 		const marker = site?.marker || /<html|<!doctype html/i;
-		if (marker.test(body)) return { ok: true, status, reason: "ok" };
+		if (marker.test(body)) return { ok: true, status, reason: "ok", cf_ray: cfRay };
 		if (body.length > 4096) return { ok: false, status, reason: "empty_200" };
 		return null;
 	}
@@ -595,24 +617,72 @@ export async function probeRelayAlive(host, { timeoutMs = TLS_TIMEOUT_MS } = {})
 }
 
 /**
- * Stage 2 — the full matrix through one relay.
- * `relaySites` are dialled through the relay; `directVerdicts` (measured once
- * per run, they do not depend on the relay) fill the sites the panel serves
- * straight from the worker. A relay is published only when **every** important
- * site is open — one blocked site is exactly the "half-broken relay" this
- * repository exists to discard.
+ * Probe one relay-route site through one relay.
+ *
+ * A full GET is the real test. When the zone's edge answers 403/429 with
+ * `cf-ray`, the stream demonstrably reached that zone — what failed is the
+ * probe (Bot Fight Mode challenges datacenter IPs with a Node TLS
+ * fingerprint regardless of the relay). In that case the same SNI is asked
+ * for `/cdn-cgi/trace`, which only the zone's own edge answers: a pass there
+ * proves SNI/zone routing through this relay (a dead address, a valid-cert
+ * failure or a wrong-zone default page cannot produce it) and is reported
+ * as `{via_trace: true, challenged: true}` so the published row can show
+ * the substitution. Anything else is retried once, then reported as-is.
  */
-export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) => s.route === "relay"), directVerdicts = {}, timeoutMs = TLS_TIMEOUT_MS, port = 443 } = {}) {
-	const sites = {};
-	for (const site of relaySites) {
+export async function probeRelaySite(host, site, { timeoutMs = TLS_TIMEOUT_MS, port = 443 } = {}) {
+	const traceSite = { id: site.id, host: site.host, path: "/cdn-cgi/trace", marker: /\bip=\d{1,3}(?:\.\d{1,3}){3}\b/ };
+	let last = { ok: false, status: 0, reason: "no_response", latency_ms: null, challenged: false, via_trace: false };
+	for (let attempt = 1; attempt <= 2; attempt++) {
 		const res = await tlsSiteGet({ connectHost: host, site, timeoutMs, port });
 		const verdict = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
-		sites[site.id] = {
+		const current = {
 			ok: verdict?.ok === true,
 			status: verdict?.status || 0,
 			reason: res.error || verdict?.reason || "no_response",
-			route: "relay",
 			latency_ms: res.latencyMs,
+			challenged: verdict?.challenged === true,
+			cf_ray: verdict?.cf_ray === true || /cf-ray:/i.test(res.text || ""),
+			via_trace: false,
+			attempts: attempt,
+		};
+		if (current.ok) return current;
+		last = current;
+		if (current.challenged) {
+			const traceRes = await tlsSiteGet({ connectHost: host, site: traceSite, timeoutMs, port });
+			const traceVerdict = traceRes.verdict || (traceRes.text ? classifySiteHttp(traceRes.text, traceSite) : null);
+			if (traceVerdict?.ok) {
+				return { ok: true, status: current.status, reason: "zone_trace", latency_ms: traceRes.latencyMs, challenged: true, cf_ray: true, via_trace: true, attempts: attempt };
+			}
+			last = { ...current, trace_reason: traceRes.error || traceVerdict?.reason || "no_response" };
+		}
+		if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 350));
+	}
+	return last;
+}
+
+/**
+ * Stage 2 — the full matrix through one relay.
+ * `relaySites` are dialled through the relay; `directVerdicts` (measured once
+ * per run, they do not depend on the relay) fill the sites the panel serves
+ * straight from the worker. A relay is published only when **every required**
+ * site is open — one blocked required site is exactly the "half-broken relay"
+ * this repository exists to discard. Advisory sites (`required: false`, e.g.
+ * whoer) are recorded per relay but never block publication. `probeFn` is
+ * injectable for tests.
+ */
+export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) => s.route === "relay"), directVerdicts = {}, timeoutMs = TLS_TIMEOUT_MS, port = 443, probeFn = probeRelaySite } = {}) {
+	const sites = {};
+	for (const site of relaySites) {
+		const verdict = await probeFn(host, site, { timeoutMs, port });
+		sites[site.id] = {
+			ok: verdict?.ok === true,
+			status: verdict?.status || 0,
+			reason: verdict?.reason || "no_response",
+			route: "relay",
+			latency_ms: verdict?.latency_ms ?? null,
+			...(site.required === false ? { required: false } : {}),
+			...(verdict?.challenged ? { challenged: true } : {}),
+			...(verdict?.via_trace ? { via_trace: true } : {}),
 		};
 	}
 	for (const [id, verdict] of Object.entries(directVerdicts)) {
@@ -621,6 +691,12 @@ export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) =>
 	}
 	const ids = Object.keys(sites);
 	const okCount = ids.filter((id) => sites[id].ok).length;
+	/* The publication gate: every required site. Direct-route verdicts only
+	   ever enter this map already-passing (the caller filters them), so they
+	   never turn a good relay bad here — the panel re-tests them at pick time. */
+	const requiredIds = ids.filter((id) => sites[id].required !== false);
+	const requiredOkCount = requiredIds.filter((id) => sites[id].ok).length;
+	const requiredOk = requiredIds.length > 0 && requiredOkCount === requiredIds.length;
 	const relayLatencies = Object.values(sites)
 		.filter((s) => s.route === "relay" && s.ok)
 		.map((s) => s.latency_ms);
@@ -628,10 +704,12 @@ export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) =>
 	return {
 		host,
 		port,
-		ok: ids.length > 0 && okCount === ids.length,
+		ok: requiredOk,
 		sites,
 		sites_ok: okCount,
 		sites_total: ids.length,
+		required_sites_ok: requiredOkCount,
+		required_sites_total: requiredIds.length,
 		latency_ms: latency,
 	};
 }
@@ -677,6 +755,34 @@ export function sortRelays(list) {
 }
 
 /**
+ * Full-verify shortlist: fastest first, but spread across /24s before filling
+ * — the fastest 320 stage-1 answers are usually one anycast neighbourhood
+ * next to the runner, which would publish a one-country pool. The second
+ * pass tops up with the remaining fastest answers when /24 diversity runs out.
+ */
+export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2 } = {}) {
+	const sorted = sortRelays(alive);
+	const picked = [];
+	const used = new Set();
+	const perBlock = new Map();
+	for (const candidate of sorted) {
+		if (picked.length >= limit) break;
+		const block = slash24Of(candidate.host);
+		if ((perBlock.get(block) || 0) >= perSlash24) continue;
+		perBlock.set(block, (perBlock.get(block) || 0) + 1);
+		used.add(candidate);
+		picked.push(candidate);
+	}
+	for (const candidate of sorted) {
+		if (picked.length >= limit) break;
+		if (used.has(candidate)) continue;
+		used.add(candidate);
+		picked.push(candidate);
+	}
+	return picked;
+}
+
+/**
  * Keep the pool diverse: at most `maxPerSlash24` relays inside one /24 and
  * `maxPerCountry` per country, so a single anycast block can never fill the
  * feed and every location keeps a usable relay.
@@ -716,13 +822,23 @@ export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOS
 		sites_detail: verification.sites,
 		sites_ok: verification.sites_ok,
 		sites_total: verification.sites_total,
+		required_sites_ok: verification.required_sites_ok ?? null,
+		required_sites_total: verification.required_sites_total ?? null,
+		/* True when every *required* site passed. Advisory sites (whoer) may
+		   be false in `sites` on a published row — see `advisory_failed_sites`. */
 		all_sites_ok: verification.ok === true,
+		advisory_failed_sites: Object.entries(verification.sites).filter(([, verdict]) => verdict?.required === false && verdict.ok !== true).map(([id]) => id),
 		/* Direct-route sites (Gemini/Google/YouTube/GitHub) that this RUNNER could
 		   not open. They never travel through a relay, so an empty list means the
 		   matrix above really covers all eight sites; a non-empty one means those
 		   four are decided by the panel at pick time (the panel refuses a relay
 		   when Gemini does not open, and says it is the Worker's egress). */
 		direct_unverified: directUnverified,
+		/* Relay-route sites this runner could not fully GET because the zone
+		   challenged a datacenter probe, but whose edge answered `/cdn-cgi/trace`
+		   for the same SNI — zone routing through the relay is proven, the full
+		   page open is re-tested by the panel at pick time. */
+		probe_challenged_sites: Object.entries(verification.sites).filter(([, verdict]) => verdict?.challenged).map(([id]) => id),
 		checked_at: checkedAt,
 		...(country
 			? {
@@ -1020,22 +1136,48 @@ export async function runCollection({
 	);
 	console.log(`[relays] Stage 1: ${alive.length}/${candidates.length} addresses answered as a Cloudflare relay`);
 
-	/* Stage 2 — full site matrix, fastest candidates first, capped. */
-	const shortlist = sortRelays(alive).slice(0, MAX_FULL_VERIFY);
+	/* Stage 2 — full site matrix, fastest candidates first (spread across
+	   /24s so one anycast neighbourhood cannot fill the shortlist), capped.
+	   Every relay-site verdict is counted, pass or fail: when a round verifies
+	   nothing, the per-site breakdown is the difference between knowing why
+	   and guessing — a zone that challenges every datacenter probe looks very
+	   different from relays that are simply dead. */
+	const shortlist = pickShortlist(alive);
 	const verified = [];
+	const stage2Detail = {};
+	const stage2Samples = [];
+	const countVerdict = (id, verdict) => {
+		const bucket = stage2Detail[id] || (stage2Detail[id] = {});
+		const key = verdict?.ok ? (verdict.via_trace ? "zone_trace" : "ok") : String(verdict?.reason || "no_response");
+		bucket[key] = (bucket[key] || 0) + 1;
+	};
 	await pool(
 		shortlist,
 		STAGE2_CONCURRENCY,
 		async (candidate) => {
 			const result = await verifyRelay(candidate.host, { relaySites, directVerdicts: directPassed });
-			if (!result.ok) return;
+			for (const site of relaySites) countVerdict(site.id, result.sites[site.id]);
+			if (!result.ok) {
+				if (stage2Samples.length < 3) {
+					stage2Samples.push(
+						`${candidate.host} · ` +
+							relaySites.map((site) => { const v = result.sites[site.id]; return `${site.id}=${v.ok ? (v.via_trace ? "zone_trace" : "ok") : v.reason}`; }).join(" ")
+					);
+				}
+				return;
+			}
 			const geo = await lookupRelayGeo(candidate.host);
 			if (geo?.country && EXCLUDED_COUNTRIES.has(geo.country)) return;
 			verified.push(buildRelayEntry(result, geo, new Date().toISOString(), { directUnverified: directUnverified.map((entry) => entry.id) }));
 		},
 		deadline
 	);
-	console.log(`[relays] Stage 2: ${verified.length}/${shortlist.length} relays opened every important site`);
+	console.log(`[relays] Stage 2: ${verified.length}/${shortlist.length} relays passed every required relay-route site`);
+	console.log(
+		`[relays] Stage 2 sites · ` +
+			relaySites.map((site) => `${site.id}[${Object.entries(stage2Detail[site.id] || {}).map(([key, count]) => `${key}=${count}`).join(" ") || "none"}]`).join(" · ")
+	);
+	for (const sample of stage2Samples) console.log(`[relays] Stage 2 sample fail ${sample}`);
 
 	const published = diversifyRelays(sortRelays(verified));
 	if (!published.length) {
@@ -1058,6 +1200,7 @@ export async function runCollection({
 					candidates_total: candidates.length,
 					relay_alive: alive.length,
 					full_verified: verified.length,
+					stage2_site_detail: stage2Detail,
 					sources,
 					direct_route: {
 						checked: Object.keys(directVerdicts).length,
@@ -1091,11 +1234,15 @@ export async function runCollection({
 		relay_alive: alive.length,
 		full_verified: verified.length,
 		published: published.length,
-		sites: RELAY_SITES.map((site) => ({ id: site.id, host: site.host, route: routes[site.id].route })),
+		sites: RELAY_SITES.map((site) => ({ id: site.id, host: site.host, route: routes[site.id].route, required: site.required !== false })),
 		/* A relay is only judged on the sites whose traffic really goes through it;
 		   the direct-route verdicts describe this runner's egress. */
 		publish_rule:
-			"every relay-route site must open through the relay; direct-route sites are re-tested by the panel at pick time and are recorded below as advisory",
+			"every REQUIRED relay-route site must reach its zone edge through the relay (full GET ok, or — when the zone challenges datacenter probes with 403/429+cf-ray — the edge /cdn-cgi/trace answers for that SNI; such relays list the site in probe_challenged_sites); whoer is advisory (required:false — probed and recorded, never blocks publication); direct-route sites are re-tested by the panel at pick time and are recorded below as advisory",
+		stage2_site_detail: stage2Detail,
+		probe_challenged: Object.fromEntries(
+			RELAY_SITES.map((site) => [site.id, published.filter((relay) => relay.sites_detail?.[site.id]?.challenged).length]).filter(([, count]) => count > 0)
+		),
 		direct_route: {
 			checked: Object.keys(directVerdicts).length,
 			verified: Object.keys(directPassed),
@@ -1119,7 +1266,7 @@ export async function runCollection({
 	await fs.writeFile(path.join(outDir, "stats.json"), `${JSON.stringify(stats, null, 2)}\n`);
 
 	console.log(
-		`[relays] Done in ${stats.duration_sec}s: ${published.length} relays · all sites ok · ${stats.countries_count} countries · median ${stats.latency_ms.median}ms`
+		`[relays] Done in ${stats.duration_sec}s: ${published.length} relays · required sites ok · ${stats.countries_count} countries · median ${stats.latency_ms.median}ms`
 	);
 	console.log(`[relays] Wrote ${path.join(outDir, "relays.json")} and stats.json (publish them to the \`relays\` branch).`);
 	return { relays: published, stats };
