@@ -113,13 +113,17 @@ export const UPSTREAM_FEEDS = [
 		urls: ["https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/relay.txt"],
 	},
 	{
-		/* Per-country TOP10 ProxyIP files, bare IPs (port 443 implied) */
+		/* Per-country TOP10 ProxyIP files, bare IPs (port 443 implied). The
+		   country is part of the URL entry: these lists are curated per
+		   country, so their declaration is the best country signal a bare
+		   IP can carry (IP-registration geo databases mostly say "US" for
+		   Cloudflare anycast prefixes). */
 		name: "wanwushequ_proxyip",
 		cadence_hours: 4,
 		urls: [
 			"DE", "FR", "GB", "NL", "SE", "PL", "FI", "LV", "CH",
 			"CA", "US", "JP", "SG", "HK", "KR", "TW", "IN",
-		].map((cc) => `https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/${cc}-TOP10.txt`),
+		].map((cc) => ({ url: `https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/${cc}-TOP10.txt`, country: cc })),
 	},
 	{
 		/* `IP,cf-meta-ip,port,speed,country,colo,tcp,tls` — 254★, all ProxyIP */
@@ -191,10 +195,10 @@ const CF_IPV4_CIDRS = [
 
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20_000);
 const TLS_TIMEOUT_MS = Number(process.env.TLS_TIMEOUT_MS || 4_000);
-const MAX_WALL_TIME_MS = Number(process.env.MAX_WALL_TIME_MS || 330_000);
+const MAX_WALL_TIME_MS = Number(process.env.MAX_WALL_TIME_MS || 480_000);
 const STAGE1_CONCURRENCY = Number(process.env.STAGE1_CONCURRENCY || 220);
 const STAGE2_CONCURRENCY = Number(process.env.STAGE2_CONCURRENCY || 12);
-const MAX_FULL_VERIFY = Number(process.env.MAX_FULL_VERIFY || 320);
+const MAX_FULL_VERIFY = Number(process.env.MAX_FULL_VERIFY || 600);
 const SAMPLE_PER_SLASH24 = Number(process.env.SAMPLE_PER_SLASH24 || 1);
 const MAX_CANDIDATES = Number(process.env.MAX_CANDIDATES || 9_000);
 /* Official ranges and community lists get separate budgets, interleaved at the
@@ -208,6 +212,9 @@ const SKIP_UNCHANGED_MAX_AGE_HOURS = Number(process.env.RELAY_SKIP_MAX_AGE_HOURS
 const FORCE_SCAN = process.env.RELAY_FORCE_SCAN === "1";
 const MAX_PER_SLASH24 = Number(process.env.MAX_PER_SLASH24 || 2);
 const MAX_PER_COUNTRY = Number(process.env.MAX_PER_COUNTRY || 60);
+/* Coverage floor: every popular country keeps at least this many relays in
+   the published pool whenever the round verified that many. */
+const MIN_PER_COUNTRY = Number(process.env.RELAY_MIN_PER_COUNTRY || 5);
 const MAX_PUBLISHED = Number(process.env.MAX_PUBLISHED || 800);
 const EXTRA_FEEDS = String(process.env.RELAY_FEEDS || "")
 	.split(",")
@@ -337,13 +344,32 @@ export function expandCfRanges(ranges, { perSlash24 = SAMPLE_PER_SLASH24, max = 
 	return out;
 }
 
-/** Parse one relay record of any supported free feed shape. */
-export function normalizeRelayRecord(raw) {
+/** Country annotated after `#` (`ip:port#US1 [note]` — the ym-cfip layout). */
+function countryFromAnnotation(text) {
+	return normalizeCountry(String(text || "").match(/#([A-Z]{2})(?=[\d\s\]]|$)/)?.[1] || null);
+}
+
+/**
+ * Parse one relay record of any supported free feed shape.
+ * `countryHint` (a per-file feed country, e.g. wanwushequ's `{CC}-TOP10.txt`)
+ * is attached when the record itself carries no country — the sources declare
+ * countries far more reliably than IP-registration geo databases do for
+ * Cloudflare anycast prefixes. The country travels as `country` only when
+ * known, so existing `{host, port}` consumers see no shape change otherwise.
+ */
+export function normalizeRelayRecord(raw, { countryHint = null } = {}) {
+	const hint = normalizeCountry(countryHint);
 	if (raw && typeof raw === "object") {
 		const host = String(raw.host || raw.ip || raw.address || raw.server || raw[1] || raw[0] || "").trim();
 		if (!isIPv4(host)) return null;
 		const port = Number(raw.port || 443);
-		return { host, port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 443 };
+		const country =
+			normalizeCountry(raw.country || raw.country_code || raw.cc || raw.geolocation?.country?.iso_code) || hint;
+		return {
+			host,
+			port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 443,
+			...(country ? { country } : {}),
+		};
 	}
 	const text = String(raw || "").trim();
 	if (!text) return null;
@@ -352,12 +378,19 @@ export function normalizeRelayRecord(raw) {
 	   - `hostname,104.16.1.2` (zone first, no port) — port 443. */
 	if (text.includes(",")) {
 		const cells = text.split(",").map((c) => c.trim());
+		/* xgonce carries the country as a bare 2-letter column (`BR`); the
+		   colo column is 3 letters, so a 2-letter cell can only be a country. */
+		const csvCountry = cells.map((c) => normalizeCountry(c)).find(Boolean) || null;
+		const withCountry = (record) => {
+			const country = csvCountry || hint;
+			return country ? { ...record, country } : record;
+		};
 		for (let i = 0; i < cells.length; i++) {
 			const cell = cells[i];
 			const pair = cell.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/);
 			if (pair) {
 				const port = Number(pair[2]);
-				return { host: pair[1], port: port > 0 && port <= 65535 ? port : 443 };
+				return withCountry({ host: pair[1], port: port > 0 && port <= 65535 ? port : 443 });
 			}
 			if (!isIPv4(cell)) continue;
 			/* A later column that is a bare integer is the port (`端口`); a
@@ -365,16 +398,21 @@ export function normalizeRelayRecord(raw) {
 			for (let j = i + 1; j < cells.length; j++) {
 				if (!/^\d{1,5}$/.test(cells[j])) continue;
 				const port = Number(cells[j]);
-				if (port > 0 && port <= 65535) return { host: cell, port };
+				if (port > 0 && port <= 65535) return withCountry({ host: cell, port });
 			}
-			return { host: cell, port: 443 };
+			return withCountry({ host: cell, port: 443 });
 		}
 		return null;
 	}
 	const withPort = text.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?/);
 	if (!withPort) return null;
 	const port = withPort[2] ? Number(withPort[2]) : 443;
-	return { host: withPort[1], port: port > 0 && port <= 65535 ? port : 443 };
+	const country = countryFromAnnotation(text) || hint;
+	return {
+		host: withPort[1],
+		port: port > 0 && port <= 65535 ? port : 443,
+		...(country ? { country } : {}),
+	};
 }
 
 /**
@@ -384,35 +422,35 @@ export function normalizeRelayRecord(raw) {
  * so the parser looks for addresses instead of guessing the schema. IPv6 is
  * skipped on purpose: relay candidates are dialled as IPv4 literals.
  */
-function collectIpsFromJson(node, out, budget = { nodes: 0 }) {
+function collectIpsFromJson(node, out, budget = { nodes: 0 }, countryHint = null) {
 	if (node === null || node === undefined) return;
 	if (typeof node === "string") {
-		const record = normalizeRelayRecord(node);
+		const record = normalizeRelayRecord(node, { countryHint });
 		if (record) out.push(record);
 		return;
 	}
 	if (typeof node !== "object") return;
 	if (budget.nodes++ > 400_000) return;
 	if (Array.isArray(node)) {
-		for (const item of node) collectIpsFromJson(item, out, budget);
+		for (const item of node) collectIpsFromJson(item, out, budget, countryHint);
 		return;
 	}
-	const direct = normalizeRelayRecord(node);
+	const direct = normalizeRelayRecord(node, { countryHint });
 	if (direct) {
 		out.push(direct);
 		return;
 	}
-	for (const value of Object.values(node)) collectIpsFromJson(value, out, budget);
+	for (const value of Object.values(node)) collectIpsFromJson(value, out, budget, countryHint);
 }
 
 /** Parse a whole feed body in any of the shapes listed above, or as text lines. */
-export function parseRelayFeed(text) {
+export function parseRelayFeed(text, { countryHint = null } = {}) {
 	const raw = String(text || "").trim();
 	if (!raw) return [];
 	if (raw.startsWith("[") || raw.startsWith("{")) {
 		try {
 			const out = [];
-			collectIpsFromJson(JSON.parse(raw), out);
+			collectIpsFromJson(JSON.parse(raw), out, { nodes: 0 }, countryHint);
 			if (out.length) return out;
 		} catch {
 			/* not JSON — fall back to line parsing */
@@ -422,7 +460,7 @@ export function parseRelayFeed(text) {
 	for (const line of raw.split(/\r?\n/)) {
 		const trimmed = line.trim();
 		if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
-		const record = normalizeRelayRecord(trimmed);
+		const record = normalizeRelayRecord(trimmed, { countryHint });
 		if (record) out.push(record);
 	}
 	return out;
@@ -572,7 +610,14 @@ async function lookupRelayGeo(ip) {
 	if (!ip) return null;
 	if (geoCache.has(ip)) return geoCache.get(ip);
 	const job = (async () => {
-		for (const url of [`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, `https://api.country.is/${encodeURIComponent(ip)}`]) {
+		/* Three free providers, tried in order — any single one rate-limits or
+		   goes down often enough that one lookup used to leave most relays
+		   country-less («UNK») and the per-country cap then starved the pool. */
+		for (const url of [
+			`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`,
+			`https://api.country.is/${encodeURIComponent(ip)}`,
+			`https://ipwho.is/${encodeURIComponent(ip)}`,
+		]) {
 			try {
 				const controller = new AbortController();
 				const timer = setTimeout(() => controller.abort(), 2_500);
@@ -783,28 +828,61 @@ export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2 }
 }
 
 /**
- * Keep the pool diverse: at most `maxPerSlash24` relays inside one /24 and
- * `maxPerCountry` per country, so a single anycast block can never fill the
- * feed and every location keeps a usable relay.
+ * Countries the audience actually picks, in priority order. Publication
+ * guarantees each of them a floor of relays (`minPerCountry`) whenever the
+ * round verified enough of them — coverage first, latency fills the rest.
  */
-export function diversifyRelays(sorted, { maxPerSlash24 = MAX_PER_SLASH24, maxPerCountry = MAX_PER_COUNTRY, max = MAX_PUBLISHED } = {}) {
+export const POPULAR_COUNTRIES = [
+	"US", "DE", "FR", "GB", "NL", "SE", "PL", "ES", "IT", "CH", "FI",
+	"CA", "JP", "KR", "SG", "HK", "TW", "IN", "AU", "BR", "TR", "AE",
+];
+
+/**
+ * Keep the pool diverse AND covering: first every popular country is topped
+ * up to `minPerCountry` relays (fastest first, /24 cap respected), then the
+ * remaining slots fill fastest-first under the per-/24 and per-country caps.
+ * Unknown-country relays («UNK» — geo lookup failed and the source declared
+ * nothing) get their own, larger cap instead of the per-country one: they
+ * are still verified relays, and capping them at 60 (the old behaviour) is
+ * what shrank an all-verified round of 320 to a published pool of 87.
+ */
+export function diversifyRelays(sorted, { maxPerSlash24 = MAX_PER_SLASH24, maxPerCountry = MAX_PER_COUNTRY, max = MAX_PUBLISHED, minPerCountry = MIN_PER_COUNTRY, popularCountries = POPULAR_COUNTRIES, maxUnknownPerCountry = null } = {}) {
+	const unknownCap = maxUnknownPerCountry ?? Math.max(maxPerCountry, Math.floor(max / 2));
 	const perBlock = new Map();
 	const perCountry = new Map();
 	const seen = new Set();
 	const out = [];
-	for (const relay of sorted) {
-		if (out.length >= max) break;
-		if (seen.has(relay.host)) continue;
+	const countryOf = (relay) => relay.geolocation?.country?.iso_code || "UNK";
+	const tryAdd = (relay) => {
+		if (out.length >= max || seen.has(relay.host)) return false;
 		const block = slash24Of(relay.host);
-		const country = relay.geolocation?.country?.iso_code || "UNK";
-		if ((perBlock.get(block) || 0) >= maxPerSlash24) continue;
-		if ((perCountry.get(country) || 0) >= maxPerCountry) continue;
+		const country = countryOf(relay);
+		if ((perBlock.get(block) || 0) >= maxPerSlash24) return false;
+		const cap = country === "UNK" ? unknownCap : maxPerCountry;
+		if ((perCountry.get(country) || 0) >= cap) return false;
 		seen.add(relay.host);
 		perBlock.set(block, (perBlock.get(block) || 0) + 1);
 		perCountry.set(country, (perCountry.get(country) || 0) + 1);
 		out.push(relay);
+		return true;
+	};
+	/* 1) Coverage floor for the popular countries, fastest first per country. */
+	const byCountry = new Map();
+	for (const relay of sorted) {
+		const country = countryOf(relay);
+		if (!byCountry.has(country)) byCountry.set(country, []);
+		byCountry.get(country).push(relay);
 	}
-	return out;
+	for (const cc of popularCountries) {
+		let taken = 0;
+		for (const relay of byCountry.get(cc) || []) {
+			if (taken >= minPerCountry) break;
+			if (tryAdd(relay)) taken++;
+		}
+	}
+	/* 2) Fill the rest fastest-first under the caps. */
+	for (const relay of sorted) tryAdd(relay);
+	return sortRelays(out);
 }
 
 /** The published row — the exact shape `src/proxy/public-lists.js` reads. */
@@ -984,7 +1062,12 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 	for (const url of extraFeeds) feedTargets.push({ name: "relay_feeds_extra", urls: [url], cadence_hours: null });
 
 	for (const feed of feedTargets) {
-		for (const url of feed.urls) {
+		for (const entry of feed.urls) {
+			/* Entries are bare URLs, or `{url, country}` for per-country files —
+			   the declared country rides along as a hint on every bare IP. */
+			const url = typeof entry === "string" ? entry : entry?.url;
+			const countryHint = typeof entry === "string" ? null : normalizeCountry(entry?.country);
+			if (!url) continue;
 			let fetched;
 			try {
 				fetched = await fetchFeed(url);
@@ -993,7 +1076,7 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 				continue;
 			}
 			const changed = previousHash.get(url) !== fetched.hash;
-			const rows = parseRelayFeed(fetched.body);
+			const rows = parseRelayFeed(fetched.body, { countryHint });
 			let added = 0;
 			for (const row of rows) if (add(row, feed.name)) added++;
 			sources.push({
@@ -1166,7 +1249,14 @@ export async function runCollection({
 				}
 				return;
 			}
-			const geo = await lookupRelayGeo(candidate.host);
+			/* The source-declared country (per-country feed file, `#CC`
+			   annotation, CSV column) outranks IP-registration geo lookups:
+			   for Cloudflare anycast prefixes the databases mostly answer
+			   with the registration country, not the curated relay country. */
+			const hintedCountry = normalizeCountry(candidate.country);
+			const geo = hintedCountry
+				? { country: hintedCountry, country_name: countryNameEn(hintedCountry) }
+				: await lookupRelayGeo(candidate.host);
 			if (geo?.country && EXCLUDED_COUNTRIES.has(geo.country)) return;
 			verified.push(buildRelayEntry(result, geo, new Date().toISOString(), { directUnverified: directUnverified.map((entry) => entry.id) }));
 		},
@@ -1257,6 +1347,8 @@ export async function runCollection({
 			max: latencies.length ? latencies[latencies.length - 1] : null,
 		},
 		countries_count: Object.keys(countries).filter((c) => c !== "UNK").length,
+		unknown_country: countries.UNK || 0,
+		popular_coverage: Object.fromEntries(POPULAR_COUNTRIES.map((cc) => [cc, countries[cc] || 0])),
 		countries,
 		sources,
 	};
