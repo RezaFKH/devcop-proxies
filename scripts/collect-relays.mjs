@@ -636,19 +636,36 @@ export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) =>
 	};
 }
 
-/** Measure the direct-route sites once: they do not depend on any relay. */
-export async function verifyDirectSites({ sites = RELAY_SITES.filter((s) => s.route === "direct"), timeoutMs = TLS_TIMEOUT_MS } = {}) {
+/**
+ * Measure the direct-route sites once: they do not depend on any relay, so their
+ * verdict describes the RUNNER's own egress, not the relay's quality.
+ *
+ * Retried once, because a datacenter IP gets a one-off `429`/consent page often
+ * enough that a single probe would mislabel the runner as blocked.
+ */
+export async function verifyDirectSites({
+	sites = RELAY_SITES.filter((s) => s.route === "direct"),
+	timeoutMs = TLS_TIMEOUT_MS,
+	attempts = 2,
+	retryDelayMs = 1_500,
+} = {}) {
 	const verdicts = {};
 	await Promise.all(
 		sites.map(async (site) => {
-			const res = await tlsSiteGet({ connectHost: site.host, site, timeoutMs });
-			const verdict = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
-			verdicts[site.id] = {
-				ok: verdict?.ok === true,
-				status: verdict?.status || 0,
-				reason: res.error || verdict?.reason || "no_response",
-				latency_ms: res.latencyMs,
-			};
+			let verdict = null;
+			for (let attempt = 1; attempt <= Math.max(1, attempts); attempt++) {
+				const res = await tlsSiteGet({ connectHost: site.host, site, timeoutMs });
+				const classified = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
+				verdict = {
+					ok: classified?.ok === true,
+					status: classified?.status || 0,
+					reason: res.error || classified?.reason || "no_response",
+					latency_ms: res.latencyMs,
+				};
+				if (verdict.ok) break;
+				if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+			}
+			verdicts[site.id] = { ...verdict, checked: true };
 		})
 	);
 	return verdicts;
@@ -685,7 +702,7 @@ export function diversifyRelays(sorted, { maxPerSlash24 = MAX_PER_SLASH24, maxPe
 }
 
 /** The published row — the exact shape `src/proxy/public-lists.js` reads. */
-export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOString()) {
+export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOString(), { directUnverified = [] } = {}) {
 	const country = geo?.country || null;
 	return {
 		protocol: "proxyip",
@@ -700,6 +717,12 @@ export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOS
 		sites_ok: verification.sites_ok,
 		sites_total: verification.sites_total,
 		all_sites_ok: verification.ok === true,
+		/* Direct-route sites (Gemini/Google/YouTube/GitHub) that this RUNNER could
+		   not open. They never travel through a relay, so an empty list means the
+		   matrix above really covers all eight sites; a non-empty one means those
+		   four are decided by the panel at pick time (the panel refuses a relay
+		   when Gemini does not open, and says it is the Worker's egress). */
+		direct_unverified: directUnverified,
 		checked_at: checkedAt,
 		...(country
 			? {
@@ -929,9 +952,23 @@ export async function runCollection({
 		extraFeeds,
 		previousSources: previousStats?.sources,
 	});
+	const byFeed = new Map();
+	for (const src of sources.filter((item) => item.url)) {
+		const bucket = byFeed.get(src.name) || { ok: 0, fail: 0, added: 0, changed: 0 };
+		if (src.ok) {
+			bucket.ok++;
+			bucket.added += src.added || 0;
+			if (src.changed) bucket.changed++;
+		} else {
+			bucket.fail++;
+		}
+		byFeed.set(src.name, bucket);
+	}
 	console.log(
 		`[relays] Candidates: ${candidates.length} (${feedCandidates} from lists · ${rangeCandidates} from Cloudflare ranges) ` +
-			`(${sources.filter((src) => src.url).map((src) => `${src.name}:${src.ok ? (src.changed ? "new" : "same") : "fail"}`).join(" ").slice(0, 400)})`
+			[...byFeed.entries()]
+				.map(([name, bucket]) => `${name}:${bucket.ok}ok/${bucket.fail}fail+${bucket.added}${bucket.changed ? "/new" : ""}`)
+				.join(" ")
 	);
 
 	const decision = shouldSkipScan({ sources, previousStats, maxAgeHours: SKIP_UNCHANGED_MAX_AGE_HOURS, forceScan });
@@ -953,14 +990,20 @@ export async function runCollection({
 	console.log(`[relays] Scanning (${decision.reason}${decision.ageHours !== undefined ? `, snapshot ${decision.ageHours.toFixed(1)}h old` : ""}).`);
 
 	const directVerdicts = await verifyDirectSites({ sites: directSiteDefs });
-	const directBlocked = Object.entries(directVerdicts).filter(([, v]) => !v.ok);
-	if (directBlocked.length) {
-		/* These sites never touch the relay, so the relay feed cannot fix them —
-		   publishing anyway would claim a health the panel cannot deliver. */
-		throw new Error(
-			`Direct-route sites unreachable from this runner: ${directBlocked
-				.map(([id, v]) => `${id}(${v.reason})`)
-				.join(", ")} — aborting to preserve the last healthy snapshot.`
+	/* Direct-route sites never traverse a relay, so their verdict describes the
+	   runner's own egress (GitHub/Azure datacenter IPs routinely get a 429 or a
+	   consent page from Google). Failing the whole scan for that would break
+	   every run on a network the relays cannot influence; the panel re-tests
+	   these sites from the Worker at pick time, which is where they matter. */
+	const directPassed = Object.fromEntries(Object.entries(directVerdicts).filter(([, verdict]) => verdict.ok));
+	const directUnverified = Object.entries(directVerdicts)
+		.filter(([, verdict]) => !verdict.ok)
+		.map(([id, verdict]) => ({ id, reason: verdict.reason, status: verdict.status }));
+	if (directUnverified.length) {
+		console.warn(
+			`[relays] Direct-route sites not open from this runner: ${directUnverified
+				.map((entry) => `${entry.id}(${entry.reason})`)
+				.join(", ")} — they do not use a relay, so they are recorded as unverified instead of failing the run.`
 		);
 	}
 
@@ -984,11 +1027,11 @@ export async function runCollection({
 		shortlist,
 		STAGE2_CONCURRENCY,
 		async (candidate) => {
-			const result = await verifyRelay(candidate.host, { relaySites, directVerdicts });
+			const result = await verifyRelay(candidate.host, { relaySites, directVerdicts: directPassed });
 			if (!result.ok) return;
 			const geo = await lookupRelayGeo(candidate.host);
 			if (geo?.country && EXCLUDED_COUNTRIES.has(geo.country)) return;
-			verified.push(buildRelayEntry(result, geo));
+			verified.push(buildRelayEntry(result, geo, new Date().toISOString(), { directUnverified: directUnverified.map((entry) => entry.id) }));
 		},
 		deadline
 	);
@@ -996,7 +1039,39 @@ export async function runCollection({
 
 	const published = diversifyRelays(sortRelays(verified));
 	if (!published.length) {
-		throw new Error("Zero all-sites relays verified — aborting publish to preserve the last healthy snapshot.");
+		/* Nothing passed this round. A red run every two hours on a feed that is
+		   still perfectly usable is noise, so keep the published snapshot and end
+		   the run successfully — unless there is nothing published yet (then this
+		   really is broken) or the operator asked for a hard failure. */
+		const previousPublished = Number(previousStats?.published || 0);
+		if (previousPublished > 0 && process.env.RELAY_FAIL_HARD !== "1") {
+			console.warn(
+				`[relays] No relay passed this round — keeping the published snapshot (${previousPublished} relays). Set RELAY_FAIL_HARD=1 to fail instead.`
+			);
+			return {
+				skipped: true,
+				relays: [],
+				stats: {
+					updated_at: new Date().toISOString(),
+					skipped: "zero_verified",
+					previous_published: previousPublished,
+					candidates_total: candidates.length,
+					relay_alive: alive.length,
+					full_verified: verified.length,
+					sources,
+					direct_route: {
+						checked: Object.keys(directVerdicts).length,
+						verified: Object.keys(directPassed),
+						unverified: directUnverified,
+					},
+				},
+			};
+		}
+		throw new Error(
+			previousPublished > 0
+				? "Zero all-sites relays verified (RELAY_FAIL_HARD=1) — aborting publish to preserve the last healthy snapshot."
+				: "Zero all-sites relays verified and nothing is published yet — see the source table in stats.json for the feeds that failed."
+		);
 	}
 
 	const perSite = Object.fromEntries(RELAY_SITES.map((site) => [site.id, published.filter((r) => r.sites?.[site.id]).length]));
@@ -1017,6 +1092,16 @@ export async function runCollection({
 		full_verified: verified.length,
 		published: published.length,
 		sites: RELAY_SITES.map((site) => ({ id: site.id, host: site.host, route: routes[site.id].route })),
+		/* A relay is only judged on the sites whose traffic really goes through it;
+		   the direct-route verdicts describe this runner's egress. */
+		publish_rule:
+			"every relay-route site must open through the relay; direct-route sites are re-tested by the panel at pick time and are recorded below as advisory",
+		direct_route: {
+			checked: Object.keys(directVerdicts).length,
+			verified: Object.keys(directPassed),
+			unverified: directUnverified,
+			verdicts: directVerdicts,
+		},
 		sites_ok: perSite,
 		all_sites_ok: published.filter((r) => r.all_sites_ok).length,
 		latency_ms: {
@@ -1043,8 +1128,15 @@ export async function runCollection({
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
 	const outArg = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(process.cwd(), "out");
+	/* The first and last lines of a CI log are what a failure is diagnosed from,
+	   so print the environment up front and the full stack when something dies. */
+	console.log(
+		`[relays] Start · node ${process.version} · ${process.platform}/${process.arch} · out ${outArg} · ` +
+			`force=${process.env.RELAY_FORCE_SCAN === "1" ? "1" : "0"} skip_max_age=${process.env.RELAY_SKIP_MAX_AGE_HOURS ?? SKIP_UNCHANGED_MAX_AGE_HOURS}h`
+	);
 	runCollection({ outDir: outArg }).catch((err) => {
 		console.error("[relays] Fatal:", err?.message || err);
+		if (err?.stack) console.error(String(err.stack).split("\n").slice(1, 12).join("\n"));
 		process.exit(1);
 	});
 }
