@@ -169,16 +169,23 @@ export const DEFAULT_CF_CIDRS = [
  * run with DoH and the panel applies the same rule, so the feed always
  * describes what the panel will actually do with a relay.
  *
- * `required: false` (whoer, by product decision): the site is still probed and
- * recorded on every row, but a whoer failure alone never blocks publication —
- * whoer is a diagnostic mirror, not a site users open through the relay, and
- * gating on it only shrank the pool. The panel mirrors this exactly.
+ * Two sites carry the gate, by product decision:
+ *   • **ChatGPT** (`route: "relay"`, required) — must open *through* the relay;
+ *     that is the functional proof the relay forwards to real sites.
+ *   • **Gemini** (`route: "direct"`) — never travels through the relay; the
+ *     panel prefers Gemini-verified relays at pick time (tier 0) but accepts
+ *     any functional relay, so a Gemini-dark egress demotes, never discards.
+ * Everything else (Claude, Cloudflare, YouTube, Google, GitHub, whoer) is
+ * `required: false`: still probed and recorded on every row, but a failure
+ * there never blocks publication. Gating on the full matrix only shrank the
+ * pool to one anycast neighbourhood next to the runner. The panel mirrors
+ * this exactly.
  */
 export const RELAY_SITES = [
 	{ id: "chatgpt", host: "chatgpt.com", path: "/", route: "relay", marker: /chatgpt|openai|<html|<!doctype html/i },
-	{ id: "claude", host: "claude.ai", path: "/", route: "relay", marker: /claude|anthropic|<html|<!doctype html/i },
+	{ id: "claude", host: "claude.ai", path: "/", route: "relay", required: false, marker: /claude|anthropic|<html|<!doctype html/i },
 	{ id: "whoer", host: "whoer.com", path: "/", route: "relay", required: false, marker: /whoer|<html|<!doctype html|\b\d{1,3}(?:\.\d{1,3}){3}\b/i },
-	{ id: "cloudflare", host: "cloudflare.com", path: "/", route: "relay", marker: /cloudflare|<html|<!doctype html/i },
+	{ id: "cloudflare", host: "cloudflare.com", path: "/", route: "relay", required: false, marker: /cloudflare|<html|<!doctype html/i },
 	{ id: "gemini", host: "gemini.google.com", path: "/app", route: "direct", marker: /gemini|gstatic\.com|<html|<!doctype html/i },
 	{ id: "google", host: "www.google.com", path: "/", route: "direct", marker: /google|<html|<!doctype html/i },
 	{ id: "youtube", host: "www.youtube.com", path: "/", route: "direct", marker: /youtube|<html|<!doctype html/i },
@@ -707,6 +714,7 @@ export async function probeRelaySite(host, site, { timeoutMs = TLS_TIMEOUT_MS, p
 
 /**
  * Stage 2 — the full matrix through one relay.
+ * The required relay-route set is ChatGPT alone (see RELAY_SITES).
  * `relaySites` are dialled through the relay; `directVerdicts` (measured once
  * per run, they do not depend on the relay) fill the sites the panel serves
  * straight from the worker. A relay is published only when **every required**
@@ -800,24 +808,40 @@ export function sortRelays(list) {
 }
 
 /**
- * Full-verify shortlist: fastest first, but spread across /24s before filling
- * — the fastest 320 stage-1 answers are usually one anycast neighbourhood
- * next to the runner, which would publish a one-country pool. The second
- * pass tops up with the remaining fastest answers when /24 diversity runs out.
+ * Full-verify shortlist: fastest first, but spread across /24s AND countries
+ * before filling — the fastest stage-1 answers are usually one anycast
+ * neighbourhood next to the runner, which would publish a one-country pool.
+ * Pass 1 caps any single *known* country at `maxCountryShare` of the
+ * shortlist (unknown-country candidates are exempt — their geo often only
+ * arrives after verification — but stay /24-bounded); pass 2 relaxes the
+ * country cap; pass 3 tops up with whatever remains, fastest first.
  */
-export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2 } = {}) {
+export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2, maxCountryShare = 0.35 } = {}) {
 	const sorted = sortRelays(alive);
 	const picked = [];
 	const used = new Set();
 	const perBlock = new Map();
-	for (const candidate of sorted) {
-		if (picked.length >= limit) break;
+	const perCountry = new Map();
+	const countryCap = Math.max(perSlash24, Math.ceil(limit * maxCountryShare));
+	const countryOf = (candidate) => {
+		const declared = String(candidate.country || "").toUpperCase();
+		if (/^[A-Z]{2}$/.test(declared)) return declared;
+		const geo = candidate.geolocation?.country?.iso_code;
+		return geo ? String(geo).toUpperCase() : "UNK";
+	};
+	const take = (candidate, respectCountry) => {
+		if (picked.length >= limit || used.has(candidate)) return;
 		const block = slash24Of(candidate.host);
-		if ((perBlock.get(block) || 0) >= perSlash24) continue;
+		if ((perBlock.get(block) || 0) >= perSlash24) return;
+		const country = countryOf(candidate);
+		if (respectCountry && country !== "UNK" && (perCountry.get(country) || 0) >= countryCap) return;
 		perBlock.set(block, (perBlock.get(block) || 0) + 1);
+		perCountry.set(country, (perCountry.get(country) || 0) + 1);
 		used.add(candidate);
 		picked.push(candidate);
-	}
+	};
+	for (const candidate of sorted) take(candidate, true);
+	for (const candidate of sorted) take(candidate, false);
 	for (const candidate of sorted) {
 		if (picked.length >= limit) break;
 		if (used.has(candidate)) continue;
@@ -909,8 +933,9 @@ export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOS
 		/* Direct-route sites (Gemini/Google/YouTube/GitHub) that this RUNNER could
 		   not open. They never travel through a relay, so an empty list means the
 		   matrix above really covers all eight sites; a non-empty one means those
-		   four are decided by the panel at pick time (the panel refuses a relay
-		   when Gemini does not open, and says it is the Worker's egress). */
+		   four are decided by the panel at pick time: Gemini is preferred
+		   there, and only the Worker's own egress being dark — which no relay
+		   can repair — stops the pick. */
 		direct_unverified: directUnverified,
 		/* Relay-route sites this runner could not fully GET because the zone
 		   challenged a datacenter probe, but whose edge answered `/cdn-cgi/trace`
@@ -982,13 +1007,48 @@ export function shouldSkipScan({ sources = [], previousStats = null, now = Date.
 }
 
 /**
+ * Seed fronts: operator-curated ProxyIP domains whose A records are working
+ * relay endpoints. The records rotate within minutes (TTL ~5m), so they are
+ * resolved fresh on every run — never hard-code the addresses. Resolved IPs
+ * enter the feeds budget like any community-list row and face the same
+ * Stage 1/2 verification as everyone else.
+ */
+export const SEED_DOMAINS = [
+	{ host: "bpb.yousef.isegaro.com", port: 443 },
+];
+
+/** A records for one seed domain via DoH; [] on any failure (fail-soft). */
+export async function resolveSeedA(host, { fetchImpl = fetch, timeoutMs = 5_000 } = {}) {
+	try {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		try {
+			const res = await fetchImpl(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
+				headers: { Accept: "application/dns-json" },
+				signal: controller.signal,
+			});
+			if (!res.ok) return [];
+			const data = await res.json();
+			return (Array.isArray(data?.Answer) ? data.Answer : [])
+				.filter((row) => row?.type === 1 && isIPv4(row.data))
+				.map((row) => row.data);
+		} finally {
+			clearTimeout(timer);
+		}
+	} catch {
+		return [];
+	}
+}
+
+/**
  * Collect candidates from every source.
  *
  *  1. Cloudflare's official IPv4 ranges, sampled per /24 (`ranges` budget).
  *  2. Last published snapshot (carry-forward) — added first to the `feeds`
  *     budget, so a bad scan round can never empty the feed.
- *  3. The community ProxyIP lists in `UPSTREAM_FEEDS`.
- *  4. Extra feeds from `RELAY_FEEDS`.
+ *  3. Seed domains (`SEED_DOMAINS`) resolved fresh via DoH.
+ *  4. The community ProxyIP lists in `UPSTREAM_FEEDS`.
+ *  5. Extra feeds from `RELAY_FEEDS`.
  *
  * Each feed records its content `hash` and whether it `changed` since the
  * published `stats.json`, which is what lets `runCollection` skip a scan when
@@ -1053,7 +1113,16 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 		}
 	}
 
-	/* 3) Community ProxyIP lists + 4) RELAY_FEEDS extras. */
+	/* 3) Seed fronts — resolved fresh (records rotate within minutes);
+	   a seed that does not resolve contributes nothing this round. */
+	for (const seed of SEED_DOMAINS) {
+		const ips = await resolveSeedA(seed.host);
+		let added = 0;
+		for (const host of ips) if (add({ host, port: seed.port || 443 }, `seed:${seed.host}`)) added++;
+		sources.push({ name: `seed:${seed.host}`, ok: ips.length > 0, resolved: ips.length, added });
+	}
+
+	/* 4) Community ProxyIP lists + 5) RELAY_FEEDS extras. */
 	const feedTargets = [];
 	for (const feed of UPSTREAM_FEEDS) {
 		const urls = Array.isArray(feed.urls) ? feed.urls : feed.url ? [feed.url] : [];
@@ -1328,7 +1397,7 @@ export async function runCollection({
 		/* A relay is only judged on the sites whose traffic really goes through it;
 		   the direct-route verdicts describe this runner's egress. */
 		publish_rule:
-			"every REQUIRED relay-route site must reach its zone edge through the relay (full GET ok, or — when the zone challenges datacenter probes with 403/429+cf-ray — the edge /cdn-cgi/trace answers for that SNI; such relays list the site in probe_challenged_sites); whoer is advisory (required:false — probed and recorded, never blocks publication); direct-route sites are re-tested by the panel at pick time and are recorded below as advisory",
+			"the REQUIRED relay-route site (ChatGPT) must reach its zone edge through the relay (full GET ok, or — when the zone challenges datacenter probes with 403/429+cf-ray — the edge /cdn-cgi/trace answers for that SNI; such relays list the site in probe_challenged_sites); Claude, Cloudflare and whoer are advisory (required:false — probed and recorded, never block publication); direct-route sites are recorded per relay (verdicts below) and preferred by the panel at pick time, Gemini first",
 		stage2_site_detail: stage2Detail,
 		probe_challenged: Object.fromEntries(
 			RELAY_SITES.map((site) => [site.id, published.filter((relay) => relay.sites_detail?.[site.id]?.challenged).length]).filter(([, count]) => count > 0)
