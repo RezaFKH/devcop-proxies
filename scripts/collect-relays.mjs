@@ -1,0 +1,1050 @@
+#!/usr/bin/env node
+/**
+ * Dev.Cop Relays — Cloudflare edge relay (ProxyIP) collector & verifier.
+ * Zero dependencies (Node.js 22 built-ins only).
+ *
+ * What this publishes
+ * -------------------
+ * A list of bare `IP:443` Cloudflare edge addresses that can be used as a
+ * **ProxyIP** relay by the Dev.Cop Panel location slots. Unlike a SOCKS/HTTP
+ * exit, a relay does not terminate traffic: the Worker dials the relay and the
+ * already-open TLS stream is re-entered into Cloudflare's network, so the
+ * destination zone is served from that edge. That is why a relay is fast — and
+ * also why a *partial* relay is a real trap: it answers Cloudflare-hosted zones
+ * but the panel's own egress is what serves everything else.
+ *
+ * So a relay is only published when it opens **every important site**, using
+ * exactly the routing the panel itself applies at runtime
+ * (`src/proxy/upstream.js` → `openUpstream`):
+ *
+ *   • Cloudflare-hosted destinations  → through the relay (SNI-level handshake)
+ *   • everything else                 → direct from the worker/collector
+ *
+ * The route of each site is resolved live via DoH (`all A records inside a
+ * Cloudflare range` ⇒ relay route), so the feed can never drift from the
+ * panel's own decision. Sites checked: ChatGPT, Claude, whoer, Cloudflare
+ * (relay route) and Gemini, Google, YouTube, GitHub (direct route) — the exact
+ * mix users complained about: «ChatGPT باز می‌شد ولی Gemini/Claude/whoer نه».
+ *
+ * Candidate sources (all free, aggregated like `devcop-proxies` aggregates
+ * SOCKS/HTTP exits)
+ * -------------------------------------------------------------------------
+ *   1. Cloudflare's published IPv4 ranges (`/ips-v4` and the public API),
+ *      sampled per /24 — always current, no scraping.
+ *   2. Community "clean IP" reference lists (see `UPSTREAM_FEEDS`), each one
+ *      best-effort: an unreachable or reshaped feed never fails the run. Every
+ *      address from every source is re-verified here anyway, so a feed can be
+ *      noisy without polluting the published list.
+ *   3. The previous published snapshot (carry-forward) so a bad scan round can
+ *      never empty the feed.
+ *   4. Any extra feed via `RELAY_FEEDS` (comma separated URLs, JSON arrays /
+ *      `{"relays":[]}` / `{"ipv4":[]}`, plain `ip[:port]` lines, `hostname,ip`
+ *      CSV — anything containing IPv4 literals).
+ *
+ * Where this lives
+ * ----------------
+ * NEXT TO the proxy collector, in the PUBLIC `RezaFKH/devcop-proxies`
+ * repository (never in the private `devcop-panel` repo — the panel fetches the
+ * feed over plain HTTPS and a private repo's raw URL answers 404):
+ *
+ *   devcop-proxies/
+ *     scripts/collect-relays.mjs          ← this file
+ *     .github/workflows/update-relays.yml ← the workflow in this folder
+ *
+ * Output is published to the orphan `relays` branch of that same repository
+ * (the proxy collector keeps its own `data` branch and force-pushes it, so the
+ * two feeds can never overwrite each other):
+ *
+ *   relays.json — every relay verified against all sites, fastest first
+ *   stats.json  — last-run statistics
+ *
+ * Panel URL: https://raw.githubusercontent.com/RezaFKH/devcop-proxies/relays/relays.json
+ */
+
+import net from "node:net";
+import { createHash } from "node:crypto";
+import tls from "node:tls";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const CARRY_FORWARD_URL = "https://raw.githubusercontent.com/RezaFKH/devcop-proxies/relays/relays.json";
+/** Previous run's statistics — only used to skip a scan when nothing changed. */
+export const CARRY_FORWARD_STATS_URL = "https://raw.githubusercontent.com/RezaFKH/devcop-proxies/relays/stats.json";
+
+/**
+ * Community ProxyIP / relay lists that are aggregated into «پروکسی‌های رله
+ * Dev.Cop» web, each with the cadence it actually publishes at (measured from
+ * its commit history, 2026-12-25):
+ *
+ *   | source                        | ★   | refresh            |
+ *   | ----------------------------- | --- | ------------------ |
+ *   | YiMing918/ym-cfip (relay.txt) | 12  | ~2 h               |
+ *   | wanwushequ/ProxyIP (TOP10)    | 21  | ~4 h               |
+ *   | xgonce/Cloudflare_IP (csv)    | 254 | ~8 h (3×/day)      |
+ *   | Wwuyi123/CF-Proxyip           | 16  | ~12 h (2×/day)     |
+ *
+ * Because the slowest of them refreshes twice a day and the fastest every two
+ * hours, the workflow runs every two hours: a scan never lags further behind
+ * than the feeds themselves, and sources that did not change are skipped
+ * instead of being re-downloaded for nothing (`RELAY_SKIP_MAX_AGE_HOURS`).
+ *
+ * Every row is re-verified locally, so a stale or noisy list costs sockets,
+ * never correctness; a dead feed is reported in `stats.json` and ignored.
+ * Add more with the `RELAY_FEEDS` environment variable (comma separated URLs).
+ */
+export const UPSTREAM_FEEDS = [
+	{
+		/* 9346 "Emilia中转" relay endpoints: `ip:port#CC1 [note]` */
+		name: "ym_cfip_relay",
+		cadence_hours: 2,
+		urls: ["https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/relay.txt"],
+	},
+	{
+		/* Per-country TOP10 ProxyIP files, bare IPs (port 443 implied) */
+		name: "wanwushequ_proxyip",
+		cadence_hours: 4,
+		urls: [
+			"DE", "FR", "GB", "NL", "SE", "PL", "FI", "LV", "CH",
+			"CA", "US", "JP", "SG", "HK", "KR", "TW", "IN",
+		].map((cc) => `https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/${cc}-TOP10.txt`),
+	},
+	{
+		/* `IP,cf-meta-ip,port,speed,country,colo,tcp,tls` — 254★, all ProxyIP */
+		name: "xgonce_proxyip",
+		cadence_hours: 8,
+		urls: ["https://raw.githubusercontent.com/xgonce/Cloudflare_IP/main/result.csv"],
+	},
+	{
+		/* Checked ProxyIP list, bare IPs */
+		name: "wwuyi123_proxyip",
+		cadence_hours: 12,
+		urls: ["https://raw.githubusercontent.com/Wwuyi123/CF-Proxyip/main/proxyip.txt"],
+	},
+];
+
+/** Free, always-current sources of Cloudflare edge addresses. */
+export const CF_RANGE_SOURCES = [
+	{ name: "cloudflare_ips_v4", url: "https://www.cloudflare.com/ips-v4", kind: "cidr" },
+	{ name: "cloudflare_api_ips", url: "https://api.cloudflare.com/client/v4/ips", kind: "cf_api" },
+];
+
+/** Offline fallback mirror of Cloudflare's published IPv4 ranges. */
+export const DEFAULT_CF_CIDRS = [
+	"173.245.48.0/20",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"141.101.64.0/18",
+	"108.162.192.0/18",
+	"190.93.240.0/20",
+	"188.114.96.0/20",
+	"197.234.240.0/22",
+	"198.41.128.0/17",
+	"162.158.0.0/15",
+	"104.16.0.0/13",
+	"104.24.0.0/14",
+	"172.64.0.0/13",
+	"131.0.72.0/22",
+];
+
+/**
+ * The important sites. `route` is a *hint* only: the real route is resolved per
+ * run with DoH and the panel applies the same rule, so the feed always
+ * describes what the panel will actually do with a relay.
+ */
+export const RELAY_SITES = [
+	{ id: "chatgpt", host: "chatgpt.com", path: "/", route: "relay", marker: /chatgpt|openai|<html|<!doctype html/i },
+	{ id: "claude", host: "claude.ai", path: "/", route: "relay", marker: /claude|anthropic|<html|<!doctype html/i },
+	{ id: "whoer", host: "whoer.com", path: "/", route: "relay", marker: /whoer|<html|<!doctype html/i },
+	{ id: "cloudflare", host: "cloudflare.com", path: "/", route: "relay", marker: /cloudflare|<html|<!doctype html/i },
+	{ id: "gemini", host: "gemini.google.com", path: "/app", route: "direct", marker: /gemini|gstatic\.com|<html|<!doctype html/i },
+	{ id: "google", host: "www.google.com", path: "/", route: "direct", marker: /google|<html|<!doctype html/i },
+	{ id: "youtube", host: "www.youtube.com", path: "/", route: "direct", marker: /youtube|<html|<!doctype html/i },
+	{ id: "github", host: "github.com", path: "/", route: "direct", marker: /github|<html|<!doctype html/i },
+];
+
+/** Cloudflare IPv4 ranges (same table the panel uses to detect a CF target). */
+const CF_IPV4_CIDRS = [
+	[0x6715f400, 22], [0x6716c800, 22], [0x671f0400, 22], [0x68100000, 12],
+	[0x6ca2c000, 18], [0x83004800, 22], [0x8d654000, 18],
+	[0xa29e0000, 15], [0xac400000, 13], [0xadf53000, 20], [0xbc726000, 20],
+	[0xbe5df000, 20], [0xc6298000, 17],
+];
+
+const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20_000);
+const TLS_TIMEOUT_MS = Number(process.env.TLS_TIMEOUT_MS || 4_000);
+const MAX_WALL_TIME_MS = Number(process.env.MAX_WALL_TIME_MS || 330_000);
+const STAGE1_CONCURRENCY = Number(process.env.STAGE1_CONCURRENCY || 220);
+const STAGE2_CONCURRENCY = Number(process.env.STAGE2_CONCURRENCY || 24);
+const MAX_FULL_VERIFY = Number(process.env.MAX_FULL_VERIFY || 320);
+const SAMPLE_PER_SLASH24 = Number(process.env.SAMPLE_PER_SLASH24 || 1);
+const MAX_CANDIDATES = Number(process.env.MAX_CANDIDATES || 9_000);
+/* Official ranges and community lists get separate budgets, interleaved at the
+   end, so a 9 000-row community feed can never starve the always-fresh edge
+   samples (or the other way round). */
+const MAX_RANGE_CANDIDATES = Number(process.env.MAX_RANGE_CANDIDATES || 3_000);
+const MAX_FEED_CANDIDATES = Number(process.env.MAX_FEED_CANDIDATES || 6_000);
+/* Skip a full scan when no upstream list changed and the published snapshot is
+   still younger than this. 0 disables the shortcut (`RELAY_FORCE_SCAN=1` too). */
+const SKIP_UNCHANGED_MAX_AGE_HOURS = Number(process.env.RELAY_SKIP_MAX_AGE_HOURS ?? 4);
+const FORCE_SCAN = process.env.RELAY_FORCE_SCAN === "1";
+const MAX_PER_SLASH24 = Number(process.env.MAX_PER_SLASH24 || 2);
+const MAX_PER_COUNTRY = Number(process.env.MAX_PER_COUNTRY || 60);
+const MAX_PUBLISHED = Number(process.env.MAX_PUBLISHED || 800);
+const EXTRA_FEEDS = String(process.env.RELAY_FEEDS || "")
+	.split(",")
+	.map((s) => s.trim())
+	.filter(Boolean);
+const EXCLUDED_COUNTRIES = new Set(["IR", "CN"]);
+
+const USER_AGENT =
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BLOCK_MARKERS =
+	/\/sorry\/|just a moment|attention required|cf-challenge|cdn-cgi\/challenge|verify you are human|detected unusual traffic|access denied|request blocked|blocked by|isn['’]t currently supported in your country|not available in your country|unsupported_country/i;
+
+const geoCache = new Map();
+const routeCache = new Map();
+
+/* ── small helpers ───────────────────────────────────────────────────────── */
+
+export function isIPv4(value) {
+	return net.isIP(String(value || "")) === 4;
+}
+
+function ipv4ToUint32(ip) {
+	const parts = String(ip).split(".");
+	if (parts.length !== 4) return null;
+	let out = 0;
+	for (const part of parts) {
+		if (!/^\d{1,3}$/.test(part)) return null;
+		const n = Number(part);
+		if (n < 0 || n > 255) return null;
+		out = ((out << 8) | n) >>> 0;
+	}
+	return out;
+}
+
+function uint32ToIpv4(value) {
+	const v = value >>> 0;
+	return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff].join(".");
+}
+
+/** Is `host` inside one of Cloudflare's published IPv4 ranges? */
+export function isCloudflareIp(host) {
+	const ipNum = ipv4ToUint32(host);
+	if (ipNum === null) return false;
+	for (const [base, bits] of CF_IPV4_CIDRS) {
+		const mask = bits === 0 ? 0 : (~((1 << (32 - bits)) - 1)) >>> 0;
+		if (((ipNum & mask) >>> 0) === ((base & mask) >>> 0)) return true;
+	}
+	return false;
+}
+
+function normalizeCountry(value) {
+	if (typeof value !== "string" && typeof value !== "number") return null;
+	const code = String(value).trim().toUpperCase();
+	return /^[A-Z]{2}$/.test(code) && code !== "ZZ" && code !== "XX" ? code : null;
+}
+
+const REGION_NAMES = typeof Intl !== "undefined" && Intl.DisplayNames ? new Intl.DisplayNames(["en"], { type: "region" }) : null;
+
+function countryNameEn(code) {
+	if (!code) return null;
+	try {
+		return REGION_NAMES?.of(code) || code;
+	} catch {
+		return code;
+	}
+}
+
+function slash24Of(host) {
+	const parts = String(host).split(".");
+	return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}` : String(host);
+}
+
+/* ── candidate discovery ─────────────────────────────────────────────────── */
+
+/** Parse a CIDR list (`/ips-v4` body or any `a.b.c.d/len` text). */
+export function parseCidrList(text) {
+	const out = [];
+	for (const line of String(text || "").split(/\r?\n/)) {
+		const m = line.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+		if (!m) continue;
+		const base = ipv4ToUint32(m[1]);
+		const bits = Number(m[2]);
+		if (base === null || bits < 8 || bits > 32) continue;
+		out.push({ base, bits });
+	}
+	return out;
+}
+
+/** Parse Cloudflare's public `/client/v4/ips` JSON response. */
+export function parseCfApiIps(json) {
+	const list = json?.result?.ipv4_cidrs;
+	if (!Array.isArray(list)) return [];
+	return parseCidrList(list.join("\n"));
+}
+
+/**
+ * Expand CIDR blocks into concrete candidate addresses. Every address inside a
+ * Cloudflare range is served by the same anycast edge, so one or two samples
+ * per /24 is enough to cover the whole footprint without a million sockets.
+ */
+export function expandCfRanges(ranges, { perSlash24 = SAMPLE_PER_SLASH24, max = MAX_CANDIDATES } = {}) {
+	const out = [];
+	const seen = new Set();
+	/* Fixed in-block offsets: any address inside a Cloudflare range is served by
+	   the same anycast edge, so a couple of spread-out samples per /24 is enough
+	   to describe the whole footprint without opening a million sockets. */
+	const palette = [0x19, 0xc8, 0x6d, 0xf1];
+	for (const { base, bits } of Array.isArray(ranges) ? ranges : []) {
+		const size = 2 ** (32 - bits);
+		/* A chunk is one /24 — or the whole block when the block is smaller. */
+		const chunk = Math.min(256, size);
+		const chunks = Math.max(1, Math.ceil(size / 256));
+		const wanted = Math.max(1, Math.min(perSlash24, chunk));
+		const offsets = palette.filter((offset) => offset < chunk).slice(0, wanted);
+		if (!offsets.length) offsets.push(0);
+		for (let c = 0; c < chunks; c++) {
+			const chunkBase = (base + c * 256) >>> 0;
+			for (const offset of offsets) {
+				const ip = uint32ToIpv4((chunkBase + offset) >>> 0);
+				if (!isCloudflareIp(ip) || seen.has(ip)) continue;
+				seen.add(ip);
+				out.push(ip);
+				if (out.length >= max) return out;
+			}
+		}
+	}
+	return out;
+}
+
+/** Parse one relay record of any supported free feed shape. */
+export function normalizeRelayRecord(raw) {
+	if (raw && typeof raw === "object") {
+		const host = String(raw.host || raw.ip || raw.address || raw.server || raw[1] || raw[0] || "").trim();
+		if (!isIPv4(host)) return null;
+		const port = Number(raw.port || 443);
+		return { host, port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 443 };
+	}
+	const text = String(raw || "").trim();
+	if (!text) return null;
+	/* CSV rows. Two layouts matter:
+	   - `IP,cf-meta-ip,port,speed,…` (xgonce) — host first, port a later column;
+	   - `hostname,104.16.1.2` (zone first, no port) — port 443. */
+	if (text.includes(",")) {
+		const cells = text.split(",").map((c) => c.trim());
+		for (let i = 0; i < cells.length; i++) {
+			const cell = cells[i];
+			const pair = cell.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/);
+			if (pair) {
+				const port = Number(pair[2]);
+				return { host: pair[1], port: port > 0 && port <= 65535 ? port : 443 };
+			}
+			if (!isIPv4(cell)) continue;
+			/* A later column that is a bare integer is the port (`端口`); a
+			   decimal column such as the speed can never match. */
+			for (let j = i + 1; j < cells.length; j++) {
+				if (!/^\d{1,5}$/.test(cells[j])) continue;
+				const port = Number(cells[j]);
+				if (port > 0 && port <= 65535) return { host: cell, port };
+			}
+			return { host: cell, port: 443 };
+		}
+		return null;
+	}
+	const withPort = text.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?/);
+	if (!withPort) return null;
+	const port = withPort[2] ? Number(withPort[2]) : 443;
+	return { host: withPort[1], port: port > 0 && port <= 65535 ? port : 443 };
+}
+
+/**
+ * Walk any JSON shape and collect every IPv4 literal in it.
+ * Community "clean IP" lists come in every possible shape (`[]` of strings,
+ * `[]` of objects, `{ipv4: []}`, `{result: {ips: []}}`, keyed by hostname, …),
+ * so the parser looks for addresses instead of guessing the schema. IPv6 is
+ * skipped on purpose: relay candidates are dialled as IPv4 literals.
+ */
+function collectIpsFromJson(node, out, budget = { nodes: 0 }) {
+	if (node === null || node === undefined) return;
+	if (typeof node === "string") {
+		const record = normalizeRelayRecord(node);
+		if (record) out.push(record);
+		return;
+	}
+	if (typeof node !== "object") return;
+	if (budget.nodes++ > 400_000) return;
+	if (Array.isArray(node)) {
+		for (const item of node) collectIpsFromJson(item, out, budget);
+		return;
+	}
+	const direct = normalizeRelayRecord(node);
+	if (direct) {
+		out.push(direct);
+		return;
+	}
+	for (const value of Object.values(node)) collectIpsFromJson(value, out, budget);
+}
+
+/** Parse a whole feed body in any of the shapes listed above, or as text lines. */
+export function parseRelayFeed(text) {
+	const raw = String(text || "").trim();
+	if (!raw) return [];
+	if (raw.startsWith("[") || raw.startsWith("{")) {
+		try {
+			const out = [];
+			collectIpsFromJson(JSON.parse(raw), out);
+			if (out.length) return out;
+		} catch {
+			/* not JSON — fall back to line parsing */
+		}
+	}
+	const out = [];
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+		const record = normalizeRelayRecord(trimmed);
+		if (record) out.push(record);
+	}
+	return out;
+}
+
+/* ── TLS probing ─────────────────────────────────────────────────────────── */
+
+/**
+ * Classify one HTTP response for one site. Returns `null` while the response is
+ * still incomplete (caller keeps reading) and a verdict otherwise.
+ *
+ * A site counts as open only when it answers like the real site: a 200 with
+ * recognisable content, or a redirect that does not point at a block/challenge
+ * page. `403`, `429`, Google's «/sorry/» and «not available in your country»
+ * are the exact failures the relay feed exists to filter out.
+ */
+export function classifySiteHttp(text, site) {
+	const sep = String(text || "").indexOf("\r\n\r\n");
+	if (sep < 0) return null;
+	const head = String(text).slice(0, sep);
+	const body = String(text).slice(sep + 4);
+	const status = Number(head.match(/^HTTP\/1\.[01] (\d{3})\b/)?.[1] || 0);
+	if (!status) return { ok: false, status: 0, reason: "bad_http" };
+	const location = head.match(/\r\nlocation:\s*([^\r\n]+)/i)?.[1]?.trim() || "";
+	if (BLOCK_MARKERS.test(location) || BLOCK_MARKERS.test(body.slice(0, 8192))) {
+		return { ok: false, status, reason: "blocked" };
+	}
+	if (status === 403 || status === 429) return { ok: false, status, reason: "blocked" };
+	if (status >= 300 && status < 400) return { ok: true, status, reason: "redirect" };
+	if (status === 200) {
+		const marker = site?.marker || /<html|<!doctype html/i;
+		if (marker.test(body)) return { ok: true, status, reason: "ok" };
+		if (body.length > 4096) return { ok: false, status, reason: "empty_200" };
+		return null;
+	}
+	return { ok: false, status, reason: `http_${status}` };
+}
+
+/**
+ * One HTTPS GET through an explicit TCP endpoint:
+ *   • `connectHost` = relay IP, `site.host` = SNI  → the relay route
+ *   • `connectHost` = site.host                    → the direct route
+ * Certificate validation stays on (`rejectUnauthorized`), so a relay that
+ * cannot serve the requested zone fails the handshake instead of returning a
+ * Cloudflare default page.
+ */
+export function tlsSiteGet({ connectHost, site, timeoutMs = TLS_TIMEOUT_MS, port = 443 }) {
+	return new Promise((resolve) => {
+		const started = Date.now();
+		let settled = false;
+		let socket = null;
+		let tlsSocket = null;
+		let text = "";
+
+		const finish = (value) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			try {
+				tlsSocket?.destroy();
+			} catch {}
+			try {
+				socket?.destroy();
+			} catch {}
+			resolve({ ...value, latencyMs: Date.now() - started, text });
+		};
+
+		const timer = setTimeout(() => finish({ error: "timeout" }), timeoutMs);
+
+		socket = net.connect({ host: connectHost, port });
+		socket.setNoDelay(true);
+		socket.once("error", (err) => finish({ error: err?.code || "tcp_error" }));
+		socket.once("connect", () => {
+			if (settled) return;
+			tlsSocket = tls.connect({
+				socket,
+				servername: site.host,
+				ALPNProtocols: ["http/1.1"],
+				rejectUnauthorized: true,
+			});
+			tlsSocket.once("error", (err) => finish({ error: err?.code || "tls_error" }));
+			tlsSocket.once("secureConnect", () => {
+				const lines = [
+					`GET ${site.path || "/"} HTTP/1.1`,
+					`Host: ${site.host}`,
+					`User-Agent: ${USER_AGENT}`,
+					"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+					"Accept-Language: en-US,en;q=0.9",
+					"Accept-Encoding: identity",
+					"Upgrade-Insecure-Requests: 1",
+					"Connection: close",
+				].join("\r\n");
+				try {
+					tlsSocket.write(`${lines}\r\n\r\n`);
+				} catch (err) {
+					finish({ error: err?.code || "write_error" });
+				}
+			});
+			tlsSocket.on("data", (chunk) => {
+				text += chunk.toString("utf8");
+				const verdict = classifySiteHttp(text, site);
+				if (verdict) return finish({ verdict });
+				if (text.length > 24 * 1024) finish({ verdict: classifySiteHttp(text, site) });
+			});
+			tlsSocket.once("end", () => finish({ verdict: classifySiteHttp(text, site) }));
+			tlsSocket.once("close", () => finish({ verdict: classifySiteHttp(text, site) }));
+		});
+	});
+}
+
+/** Does the destination resolve *only* to Cloudflare addresses? (mirrors openUpstream) */
+export async function resolveSiteRoute(host, { timeoutMs = 3_500 } = {}) {
+	if (routeCache.has(host)) return routeCache.get(host);
+	const job = (async () => {
+		try {
+			const controller = new AbortController();
+			const timer = setTimeout(() => controller.abort(), timeoutMs);
+			try {
+				const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
+					headers: { Accept: "application/dns-json" },
+					signal: controller.signal,
+				});
+				if (!res.ok) return null;
+				const data = await res.json();
+				const ips = (Array.isArray(data?.Answer) ? data.Answer : [])
+					.filter((row) => row?.type === 1 && isIPv4(row.data))
+					.map((row) => row.data);
+				if (!ips.length) return null;
+				return { cfHosted: ips.every(isCloudflareIp), ips };
+			} finally {
+				clearTimeout(timer);
+			}
+		} catch {
+			return null;
+		}
+	})();
+	routeCache.set(host, job);
+	return job;
+}
+
+async function lookupRelayGeo(ip) {
+	if (!ip) return null;
+	if (geoCache.has(ip)) return geoCache.get(ip);
+	const job = (async () => {
+		for (const url of [`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, `https://api.country.is/${encodeURIComponent(ip)}`]) {
+			try {
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(), 2_500);
+				try {
+					const res = await fetch(url, { signal: controller.signal });
+					if (!res.ok) continue;
+					const data = await res.json();
+					const code = normalizeCountry(data?.country_code || data?.country);
+					if (!code) continue;
+					const city = data?.city && String(data.city).trim() ? String(data.city).trim() : null;
+					return { country: code, country_name: countryNameEn(code), city };
+				} finally {
+					clearTimeout(timer);
+				}
+			} catch {}
+		}
+		return null;
+	})();
+	geoCache.set(ip, job);
+	const geo = await job;
+	if (!geo) geoCache.delete(ip);
+	return geo;
+}
+
+/* ── verification ────────────────────────────────────────────────────────── */
+
+/**
+ * Stage 1 — is this address a live Cloudflare relay at all?
+ * A relay must complete a TLS handshake with `SNI cloudflare.com` and return an
+ * answer that carries `cf-ray`; that combination is what distinguishes a real
+ * Cloudflare edge from an unrelated server that merely listens on 443.
+ */
+export async function probeRelayAlive(host, { timeoutMs = TLS_TIMEOUT_MS } = {}) {
+	const site = { host: "cloudflare.com", path: "/", marker: /cloudflare|<html|<!doctype html/i };
+	const res = await tlsSiteGet({ connectHost: host, site, timeoutMs });
+	const verdict = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
+	const cfRay = /cf-ray:/i.test(res.text || "");
+	const server = /^server:\s*cloudflare/im.test(res.text || "");
+	if (!verdict?.ok) return { host, ok: false, reason: res.error || verdict?.reason || "no_response", latencyMs: res.latencyMs };
+	if (!cfRay && !server) return { host, ok: false, reason: "not-cloudflare", latencyMs: res.latencyMs };
+	return { host, ok: true, latencyMs: res.latencyMs, cf_ray: cfRay };
+}
+
+/**
+ * Stage 2 — the full matrix through one relay.
+ * `relaySites` are dialled through the relay; `directVerdicts` (measured once
+ * per run, they do not depend on the relay) fill the sites the panel serves
+ * straight from the worker. A relay is published only when **every** important
+ * site is open — one blocked site is exactly the "half-broken relay" this
+ * repository exists to discard.
+ */
+export async function verifyRelay(host, { relaySites = RELAY_SITES.filter((s) => s.route === "relay"), directVerdicts = {}, timeoutMs = TLS_TIMEOUT_MS, port = 443 } = {}) {
+	const sites = {};
+	for (const site of relaySites) {
+		const res = await tlsSiteGet({ connectHost: host, site, timeoutMs, port });
+		const verdict = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
+		sites[site.id] = {
+			ok: verdict?.ok === true,
+			status: verdict?.status || 0,
+			reason: res.error || verdict?.reason || "no_response",
+			route: "relay",
+			latency_ms: res.latencyMs,
+		};
+	}
+	for (const [id, verdict] of Object.entries(directVerdicts)) {
+		if (sites[id]) continue;
+		sites[id] = { ...verdict, route: "direct" };
+	}
+	const ids = Object.keys(sites);
+	const okCount = ids.filter((id) => sites[id].ok).length;
+	const relayLatencies = Object.values(sites)
+		.filter((s) => s.route === "relay" && s.ok)
+		.map((s) => s.latency_ms);
+	const latency = relayLatencies.length ? Math.round(relayLatencies.reduce((a, b) => a + b, 0) / relayLatencies.length) : null;
+	return {
+		host,
+		port,
+		ok: ids.length > 0 && okCount === ids.length,
+		sites,
+		sites_ok: okCount,
+		sites_total: ids.length,
+		latency_ms: latency,
+	};
+}
+
+/** Measure the direct-route sites once: they do not depend on any relay. */
+export async function verifyDirectSites({ sites = RELAY_SITES.filter((s) => s.route === "direct"), timeoutMs = TLS_TIMEOUT_MS } = {}) {
+	const verdicts = {};
+	await Promise.all(
+		sites.map(async (site) => {
+			const res = await tlsSiteGet({ connectHost: site.host, site, timeoutMs });
+			const verdict = res.verdict || (res.text ? classifySiteHttp(res.text, site) : null);
+			verdicts[site.id] = {
+				ok: verdict?.ok === true,
+				status: verdict?.status || 0,
+				reason: res.error || verdict?.reason || "no_response",
+				latency_ms: res.latencyMs,
+			};
+		})
+	);
+	return verdicts;
+}
+
+/** Fastest first; every published row is all-sites-ok by construction. */
+export function sortRelays(list) {
+	return [...list].sort((a, b) => (a.latency_ms ?? 9_999) - (b.latency_ms ?? 9_999));
+}
+
+/**
+ * Keep the pool diverse: at most `maxPerSlash24` relays inside one /24 and
+ * `maxPerCountry` per country, so a single anycast block can never fill the
+ * feed and every location keeps a usable relay.
+ */
+export function diversifyRelays(sorted, { maxPerSlash24 = MAX_PER_SLASH24, maxPerCountry = MAX_PER_COUNTRY, max = MAX_PUBLISHED } = {}) {
+	const perBlock = new Map();
+	const perCountry = new Map();
+	const seen = new Set();
+	const out = [];
+	for (const relay of sorted) {
+		if (out.length >= max) break;
+		if (seen.has(relay.host)) continue;
+		const block = slash24Of(relay.host);
+		const country = relay.geolocation?.country?.iso_code || "UNK";
+		if ((perBlock.get(block) || 0) >= maxPerSlash24) continue;
+		if ((perCountry.get(country) || 0) >= maxPerCountry) continue;
+		seen.add(relay.host);
+		perBlock.set(block, (perBlock.get(block) || 0) + 1);
+		perCountry.set(country, (perCountry.get(country) || 0) + 1);
+		out.push(relay);
+	}
+	return out;
+}
+
+/** The published row — the exact shape `src/proxy/public-lists.js` reads. */
+export function buildRelayEntry(verification, geo, checkedAt = new Date().toISOString()) {
+	const country = geo?.country || null;
+	return {
+		protocol: "proxyip",
+		type: "relay",
+		relay: true,
+		host: verification.host,
+		port: verification.port || 443,
+		timeout: Number(((verification.latency_ms ?? TLS_TIMEOUT_MS) / 1000).toFixed(3)),
+		latency_ms: verification.latency_ms,
+		sites: Object.fromEntries(Object.entries(verification.sites).map(([id, v]) => [id, v.ok === true])),
+		sites_detail: verification.sites,
+		sites_ok: verification.sites_ok,
+		sites_total: verification.sites_total,
+		all_sites_ok: verification.ok === true,
+		checked_at: checkedAt,
+		...(country
+			? {
+					geolocation: {
+						country: { iso_code: country, ...(geo?.country_name ? { names: { en: geo.country_name } } : {}) },
+						...(geo?.city ? { city: { names: { en: geo.city } } } : {}),
+					},
+				}
+			: {}),
+	};
+}
+
+/* ── orchestration ───────────────────────────────────────────────────────── */
+
+async function fetchText(url, headers = {}) {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+	try {
+		const res = await fetch(url, { signal: controller.signal, headers: { "User-Agent": "DevCop-Relays/1.0", ...headers } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.text();
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** GET + content hash, so a feed that has not changed can be recognised. */
+async function fetchFeed(url) {
+	const body = await fetchText(url);
+	const hash = createHash("sha256").update(body).digest("hex").slice(0, 16);
+	return { body, hash };
+}
+
+/** Best-effort JSON fetch (missing/broken published files must never fail a run). */
+async function fetchJson(url) {
+	if (!url) return null;
+	try {
+		return JSON.parse(await fetchText(url));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Should this round be skipped?
+ *
+ * The aggregated lists refresh every 2–12 hours, so a two-hourly run usually
+ * finds byte-identical feeds. Skipping keeps GitHub Actions cheap and — more
+ * importantly — never republishes a snapshot that is still fresh.
+ * A changed list, a stale snapshot, a forced run or a round where no list could
+ * be downloaded always scans.
+ */
+export function shouldSkipScan({ sources = [], previousStats = null, now = Date.now(), maxAgeHours = SKIP_UNCHANGED_MAX_AGE_HOURS, forceScan = false } = {}) {
+	if (forceScan || !(maxAgeHours > 0)) return { skip: false, reason: forceScan ? "forced" : "age_limit_disabled" };
+	const listSources = (Array.isArray(sources) ? sources : []).filter((src) => src?.url && src.ok);
+	if (!listSources.length) return { skip: false, reason: "no_list_sources" };
+	if (listSources.some((src) => src.changed !== false)) return { skip: false, reason: "list_changed" };
+	const updatedAt = Date.parse(previousStats?.updated_at);
+	if (!Number.isFinite(updatedAt)) return { skip: false, reason: "no_previous_snapshot" };
+	const ageHours = (now - updatedAt) / 3_600_000;
+	if (!(ageHours >= 0) || ageHours >= maxAgeHours) return { skip: false, reason: "snapshot_stale", ageHours };
+	return { skip: true, reason: "sources_unchanged", ageHours };
+}
+
+/**
+ * Collect candidates from every source.
+ *
+ *  1. Cloudflare's official IPv4 ranges, sampled per /24 (`ranges` budget).
+ *  2. Last published snapshot (carry-forward) — added first to the `feeds`
+ *     budget, so a bad scan round can never empty the feed.
+ *  3. The community ProxyIP lists in `UPSTREAM_FEEDS`.
+ *  4. Extra feeds from `RELAY_FEEDS`.
+ *
+ * Each feed records its content `hash` and whether it `changed` since the
+ * published `stats.json`, which is what lets `runCollection` skip a scan when
+ * nothing new arrived (the feeds only refresh every 2–12 hours).
+ */
+async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources = [] }) {
+	const previousHash = new Map();
+	for (const prev of Array.isArray(previousSources) ? previousSources : []) {
+		if (prev?.url && prev?.hash) previousHash.set(String(prev.url), String(prev.hash));
+	}
+
+	const buckets = { feeds: [], ranges: [] };
+	const seen = new Set();
+	const add = (record, source, bucket = "feeds") => {
+		if (!record?.host || !isIPv4(record.host)) return false;
+		const key = `${record.host}:${record.port}`;
+		if (seen.has(key)) return false;
+		if (buckets[bucket].length >= (bucket === "ranges" ? MAX_RANGE_CANDIDATES : MAX_FEED_CANDIDATES)) return false;
+		seen.add(key);
+		buckets[bucket].push({ ...record, source });
+		return true;
+	};
+
+	const sources = [];
+
+	/* 1) Free, official: Cloudflare's published ranges, sampled per /24. */
+	let ranges = [];
+	for (const source of CF_RANGE_SOURCES) {
+		try {
+			const body = await fetchText(source.url);
+			const parsed = source.kind === "cf_api" ? parseCfApiIps(JSON.parse(body)) : parseCidrList(body);
+			if (parsed.length) {
+				ranges = ranges.concat(parsed);
+				sources.push({ name: source.name, ok: true, cidrs: parsed.length });
+			} else {
+				sources.push({ name: source.name, ok: false, error: "empty" });
+			}
+		} catch (error) {
+			sources.push({ name: source.name, ok: false, error: String(error?.message || error) });
+		}
+	}
+	if (!ranges.length) {
+		ranges = parseCidrList(DEFAULT_CF_CIDRS.join("\n"));
+		sources.push({ name: "builtin_ranges", ok: true, cidrs: ranges.length });
+	}
+	let rangeAdded = 0;
+	for (const host of expandCfRanges(ranges, { max: MAX_RANGE_CANDIDATES })) {
+		if (add({ host, port: 443 }, "cloudflare_ranges", "ranges")) rangeAdded++;
+	}
+	sources.push({ name: "cloudflare_ranges", ok: rangeAdded > 0, relays: rangeAdded });
+
+	/* 2) Carry forward the last healthy snapshot (never lose a good relay). */
+	if (carryForwardUrl) {
+		try {
+			const body = await fetchText(carryForwardUrl);
+			const rows = parseRelayFeed(body);
+			let kept = 0;
+			for (const row of rows) if (add(row, "carry_forward")) kept++;
+			sources.push({ name: "carry_forward", ok: true, relays: rows.length, added: kept });
+		} catch (error) {
+			sources.push({ name: "carry_forward", ok: false, error: String(error?.message || error) });
+		}
+	}
+
+	/* 3) Community ProxyIP lists + 4) RELAY_FEEDS extras. */
+	const feedTargets = [];
+	for (const feed of UPSTREAM_FEEDS) {
+		const urls = Array.isArray(feed.urls) ? feed.urls : feed.url ? [feed.url] : [];
+		feedTargets.push({ ...feed, urls });
+	}
+	for (const url of extraFeeds) feedTargets.push({ name: "relay_feeds_extra", urls: [url], cadence_hours: null });
+
+	for (const feed of feedTargets) {
+		for (const url of feed.urls) {
+			let fetched;
+			try {
+				fetched = await fetchFeed(url);
+			} catch (error) {
+				sources.push({ name: feed.name, url, ok: false, error: String(error?.message || error) });
+				continue;
+			}
+			const changed = previousHash.get(url) !== fetched.hash;
+			const rows = parseRelayFeed(fetched.body);
+			let added = 0;
+			for (const row of rows) if (add(row, feed.name)) added++;
+			sources.push({
+				name: feed.name,
+				url,
+				ok: rows.length > 0,
+				relays: rows.length,
+				added,
+				hash: fetched.hash,
+				changed,
+				cadence_hours: feed.cadence_hours ?? null,
+			});
+		}
+	}
+
+	/* Interleave the two budgets so the stage-2 shortlist (fastest first) can
+	   draw from both kinds of relay instead of only one of them. */
+	const candidates = [];
+	for (let i = 0; i < Math.max(buckets.feeds.length, buckets.ranges.length); i++) {
+		if (i < buckets.feeds.length) candidates.push(buckets.feeds[i]);
+		if (i < buckets.ranges.length) candidates.push(buckets.ranges[i]);
+	}
+	return { candidates: candidates.slice(0, MAX_CANDIDATES), sources, feedCandidates: buckets.feeds.length, rangeCandidates: buckets.ranges.length };
+}
+
+async function pool(items, concurrency, worker, deadline) {
+	let cursor = 0;
+	const runners = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, async () => {
+		while (cursor < items.length && Date.now() < deadline) {
+			const item = items[cursor++];
+			try {
+				await worker(item);
+			} catch {
+				/* a dead candidate is the normal case, not an error */
+			}
+		}
+	});
+	await Promise.all(runners);
+}
+
+export async function runCollection({
+	outDir = process.cwd(),
+	carryForwardUrl = CARRY_FORWARD_URL,
+	statsUrl = CARRY_FORWARD_STATS_URL,
+	extraFeeds = EXTRA_FEEDS,
+	forceScan = FORCE_SCAN,
+} = {}) {
+	const startedAt = new Date();
+	const deadline = startedAt.getTime() + MAX_WALL_TIME_MS;
+
+	/* Which sites the panel serves through a relay and which it serves direct
+	   is resolved live, exactly like `openUpstream` decides it at runtime. */
+	const routes = {};
+	await Promise.all(
+		RELAY_SITES.map(async (site) => {
+			const resolved = await resolveSiteRoute(site.host);
+			const route = resolved ? (resolved.cfHosted ? "relay" : "direct") : site.route;
+			routes[site.id] = { host: site.host, route, resolved: resolved?.cfHosted ?? null };
+		})
+	);
+	const relaySites = RELAY_SITES.filter((site) => routes[site.id].route === "relay");
+	const directSiteDefs = RELAY_SITES.filter((site) => routes[site.id].route === "direct");
+	console.log(`[relays] Relay route: ${relaySites.map((s) => s.id).join(", ")} · direct route: ${directSiteDefs.map((s) => s.id).join(", ")}`);
+
+	/* The feeds refresh every 2–12 hours, so most two-hourly runs would re-download
+	   identical lists. Their published `stats.json` carries the previous content
+	   hashes: when every list is unchanged and the snapshot is still fresh, stop
+	   here and keep the published feed untouched. */
+	const previousStats = await fetchJson(statsUrl);
+	const { candidates, sources, feedCandidates, rangeCandidates } = await gatherCandidates({
+		carryForwardUrl,
+		extraFeeds,
+		previousSources: previousStats?.sources,
+	});
+	console.log(
+		`[relays] Candidates: ${candidates.length} (${feedCandidates} from lists · ${rangeCandidates} from Cloudflare ranges) ` +
+			`(${sources.filter((src) => src.url).map((src) => `${src.name}:${src.ok ? (src.changed ? "new" : "same") : "fail"}`).join(" ").slice(0, 400)})`
+	);
+
+	const decision = shouldSkipScan({ sources, previousStats, maxAgeHours: SKIP_UNCHANGED_MAX_AGE_HOURS, forceScan });
+	if (decision.skip) {
+		console.log(
+			`[relays] Every list is unchanged and the published snapshot is ${decision.ageHours.toFixed(1)}h old (< ${SKIP_UNCHANGED_MAX_AGE_HOURS}h) — skipping this round, feed untouched.`
+		);
+		return {
+			skipped: true,
+			relays: [],
+			stats: {
+				updated_at: new Date().toISOString(),
+				skipped: decision.reason,
+				snapshot_age_hours: Number(decision.ageHours.toFixed(1)),
+				sources,
+			},
+		};
+	}
+	console.log(`[relays] Scanning (${decision.reason}${decision.ageHours !== undefined ? `, snapshot ${decision.ageHours.toFixed(1)}h old` : ""}).`);
+
+	const directVerdicts = await verifyDirectSites({ sites: directSiteDefs });
+	const directBlocked = Object.entries(directVerdicts).filter(([, v]) => !v.ok);
+	if (directBlocked.length) {
+		/* These sites never touch the relay, so the relay feed cannot fix them —
+		   publishing anyway would claim a health the panel cannot deliver. */
+		throw new Error(
+			`Direct-route sites unreachable from this runner: ${directBlocked
+				.map(([id, v]) => `${id}(${v.reason})`)
+				.join(", ")} — aborting to preserve the last healthy snapshot.`
+		);
+	}
+
+	/* Stage 1 — cheap liveness: SNI cloudflare.com through the candidate. */
+	const alive = [];
+	await pool(
+		candidates,
+		STAGE1_CONCURRENCY,
+		async (candidate) => {
+			const probe = await probeRelayAlive(candidate.host);
+			if (probe.ok) alive.push({ ...candidate, latency_ms: probe.latencyMs });
+		},
+		deadline
+	);
+	console.log(`[relays] Stage 1: ${alive.length}/${candidates.length} addresses answered as a Cloudflare relay`);
+
+	/* Stage 2 — full site matrix, fastest candidates first, capped. */
+	const shortlist = sortRelays(alive).slice(0, MAX_FULL_VERIFY);
+	const verified = [];
+	await pool(
+		shortlist,
+		STAGE2_CONCURRENCY,
+		async (candidate) => {
+			const result = await verifyRelay(candidate.host, { relaySites, directVerdicts });
+			if (!result.ok) return;
+			const geo = await lookupRelayGeo(candidate.host);
+			if (geo?.country && EXCLUDED_COUNTRIES.has(geo.country)) return;
+			verified.push(buildRelayEntry(result, geo));
+		},
+		deadline
+	);
+	console.log(`[relays] Stage 2: ${verified.length}/${shortlist.length} relays opened every important site`);
+
+	const published = diversifyRelays(sortRelays(verified));
+	if (!published.length) {
+		throw new Error("Zero all-sites relays verified — aborting publish to preserve the last healthy snapshot.");
+	}
+
+	const perSite = Object.fromEntries(RELAY_SITES.map((site) => [site.id, published.filter((r) => r.sites?.[site.id]).length]));
+	const countries = {};
+	for (const relay of published) {
+		const cc = relay.geolocation?.country?.iso_code || "UNK";
+		countries[cc] = (countries[cc] || 0) + 1;
+	}
+	const latencies = published.map((r) => r.latency_ms).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+
+	const stats = {
+		updated_at: new Date().toISOString(),
+		duration_sec: Number(((Date.now() - startedAt.getTime()) / 1000).toFixed(1)),
+		candidates_total: candidates.length,
+		candidates_from_lists: feedCandidates,
+		candidates_from_ranges: rangeCandidates,
+		relay_alive: alive.length,
+		full_verified: verified.length,
+		published: published.length,
+		sites: RELAY_SITES.map((site) => ({ id: site.id, host: site.host, route: routes[site.id].route })),
+		sites_ok: perSite,
+		all_sites_ok: published.filter((r) => r.all_sites_ok).length,
+		latency_ms: {
+			min: latencies[0] ?? null,
+			median: latencies.length ? latencies[Math.floor(latencies.length / 2)] : null,
+			max: latencies.length ? latencies[latencies.length - 1] : null,
+		},
+		countries_count: Object.keys(countries).filter((c) => c !== "UNK").length,
+		countries,
+		sources,
+	};
+
+	await fs.mkdir(outDir, { recursive: true });
+	await fs.writeFile(path.join(outDir, "relays.json"), JSON.stringify(published));
+	await fs.writeFile(path.join(outDir, "stats.json"), `${JSON.stringify(stats, null, 2)}\n`);
+
+	console.log(
+		`[relays] Done in ${stats.duration_sec}s: ${published.length} relays · all sites ok · ${stats.countries_count} countries · median ${stats.latency_ms.median}ms`
+	);
+	console.log(`[relays] Wrote ${path.join(outDir, "relays.json")} and stats.json (publish them to the \`relays\` branch).`);
+	return { relays: published, stats };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+	const outArg = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(process.cwd(), "out");
+	runCollection({ outDir: outArg }).catch((err) => {
+		console.error("[relays] Fatal:", err?.message || err);
+		process.exit(1);
+	});
+}
