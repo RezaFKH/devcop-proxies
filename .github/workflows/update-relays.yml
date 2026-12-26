@@ -48,7 +48,11 @@ jobs:
           node-version: "22"
 
       - name: Collect and verify relays (ChatGPT + Claude + whoer + Cloudflare, plus Gemini + Google + YouTube + GitHub on the direct route)
-        run: node scripts/collect-relays.mjs ./dist-relay-feed
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ./dist-relay-feed
+          node scripts/collect-relays.mjs ./dist-relay-feed 2>&1 | tee ./relay-run.log
 
       # The collector writes nothing when every aggregated list is byte-identical
       # to the published run and the snapshot is younger than 4 hours; in that
@@ -62,6 +66,36 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "::notice::sources unchanged — keeping the published relays snapshot"
           fi
+
+      # A failed run is useless if the log only lives behind a login: the last
+      # 60 lines go to the job summary and the whole log to a `relays-debug`
+      # branch, so a failure can be read (and fixed) without the Actions log.
+      - name: Report the failure
+        if: failure()
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          LOG=./relay-run.log
+          [ -f "$LOG" ] || LOG=/dev/null
+          {
+            echo "### Relay scan failed"
+            echo '```'
+            tail -n 60 "$LOG" 2>/dev/null || echo "(no log was produced)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          if [ "$LOG" = /dev/null ]; then exit 0; fi
+          WORK=$(mktemp -d)
+          cp "$LOG" "$WORK/relay-failure.log"
+          tail -n 400 "$LOG" > "$WORK/last-400-lines.log" || true
+          (cd "$WORK" && git init -q && git checkout -q -b relays-debug && \
+            git config user.name "github-actions[bot]" && \
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com" && \
+            git add relay-failure.log last-400-lines.log && \
+            git commit -q -m "chore: relay scan failure log ($(date -u +'%Y-%m-%d %H:%M UTC'))" && \
+            git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" relays-debug:relays-debug) || \
+            echo "::warning::could not publish the failure log to the relays-debug branch"
 
       - name: Publish single-commit snapshot to orphan relays branch
         if: steps.gate.outputs.publish == 'true'
