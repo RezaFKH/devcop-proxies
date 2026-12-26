@@ -1,0 +1,80 @@
+name: Update Relay Pool
+
+# This workflow belongs to the PUBLIC `RezaFKH/devcop-proxies` repository.
+# Copy it there as `.github/workflows/update-relays.yml` together with
+# `scripts/collect-relays.mjs`.
+#
+# It publishes to the orphan `relays` branch — deliberately NOT the `data`
+# branch used by the SOCKS/HTTP proxy collector, because that workflow
+# force-pushes `data` with only its own two files and would delete the relay
+# feed on every run.
+#
+# Panel URL: https://raw.githubusercontent.com/RezaFKH/devcop-proxies/relays/relays.json
+
+on:
+  schedule:
+    # The aggregated lists refresh every 2–12 hours (ym-cfip ~2h, wanwushequ
+    # ~4h, xgonce ~8h, Wwuyi123 ~12h), so every two hours already keeps the
+    # feed fresher than its own inputs; when nothing changed the collector
+    # exits in seconds and the published branch is left untouched. The minute
+    # is offset from the proxy job (:13 / :43) to keep Actions queues calm.
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/collect-relays.mjs"
+      - ".github/workflows/update-relays.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: relay-feed-update
+  cancel-in-progress: false
+
+jobs:
+  collect-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Collect and verify relays (ChatGPT + Claude + whoer + Cloudflare, plus Gemini + Google + YouTube + GitHub on the direct route)
+        run: node scripts/collect-relays.mjs ./dist-relay-feed
+
+      # The collector writes nothing when every aggregated list is byte-identical
+      # to the published run and the snapshot is younger than 4 hours; in that
+      # case the existing `relays` branch stays as it is.
+      - name: Skip publish when no list changed
+        id: gate
+        run: |
+          if [ -f ./dist-relay-feed/relays.json ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::sources unchanged — keeping the published relays snapshot"
+          fi
+
+      - name: Publish single-commit snapshot to orphan relays branch
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd ./dist-relay-feed
+          git init -q
+          git checkout -q -b relays
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add relays.json stats.json
+          git commit -q -m "chore: refresh all-sites relay snapshot ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" relays:relays
