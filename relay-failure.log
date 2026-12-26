@@ -1,0 +1,10 @@
+[relays] Start · node v22.24.0 · linux/x64 · out /home/runner/work/devcop-proxies/devcop-proxies/dist-relay-feed · force=0 skip_max_age=4h
+[relays] Relay route: chatgpt, whoer, cloudflare · direct route: claude, gemini, google, youtube, github
+[relays] Candidates: 9000 (6000 from lists · 3000 from Cloudflare ranges) ym_cfip_relay:1ok/0fail+6000/new wanwushequ_proxyip:17ok/0fail+0/new xgonce_proxyip:1ok/0fail+0/new wwuyi123_proxyip:1ok/0fail+0/new
+[relays] Scanning (list_changed).
+[relays] Direct-route sites not open from this runner: claude(blocked) — they do not use a relay, so they are recorded as unverified instead of failing the run.
+[relays] Stage 1: 5434/9000 addresses answered as a Cloudflare relay
+[relays] Stage 2: 0/320 relays opened every important site
+[relays] Fatal: Zero all-sites relays verified and nothing is published yet — see the source table in stats.json for the feeds that failed.
+    at runCollection (file:///home/runner/work/devcop-proxies/devcop-proxies/scripts/collect-relays.mjs:1070:9)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
