@@ -41,8 +41,9 @@
  * Candidate sources (all free, aggregated like `devcop-proxies` aggregates
  * SOCKS/HTTP exits)
  * -------------------------------------------------------------------------
- *   1. Cloudflare's published IPv4 ranges (`/ips-v4` and the public API),
- *      sampled per /24 — always current, no scraping.
+ *   1. Curated seed domains (`SEED_DOMAINS`), resolved fresh every run.
+ *      Cloudflare's own ranges are never candidates: a Worker cannot connect
+ *      to them.
  *   2. Community "clean IP" reference lists (see `UPSTREAM_FEEDS`), each one
  *      best-effort: an unreachable or reshaped feed never fails the run. Every
  *      address from every source is re-verified here anyway, so a feed can be
@@ -192,12 +193,16 @@ export const RELAY_SITES = [
 	{ id: "github", host: "github.com", path: "/", route: "direct", marker: /github|<html|<!doctype html/i },
 ];
 
+/** Bumped when the candidate rules change, so an older snapshot cannot make the
+    unchanged-lists shortcut skip the first run of the new rules. */
+export const COLLECTOR_VERSION = 2;
+
 /** Cloudflare IPv4 ranges (same table the panel uses to detect a CF target). */
 const CF_IPV4_CIDRS = [
 	[0x6715f400, 22], [0x6716c800, 22], [0x671f0400, 22], [0x68100000, 12],
 	[0x6ca2c000, 18], [0x83004800, 22], [0x8d654000, 18],
 	[0xa29e0000, 15], [0xac400000, 13], [0xadf53000, 20], [0xbc726000, 20],
-	[0xbe5df000, 20], [0xc6298000, 17],
+	[0xbe5df000, 20], [0xc5eaf000, 22], [0xc6298000, 17],
 ];
 
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 20_000);
@@ -208,10 +213,6 @@ const STAGE2_CONCURRENCY = Number(process.env.STAGE2_CONCURRENCY || 12);
 const MAX_FULL_VERIFY = Number(process.env.MAX_FULL_VERIFY || 600);
 const SAMPLE_PER_SLASH24 = Number(process.env.SAMPLE_PER_SLASH24 || 1);
 const MAX_CANDIDATES = Number(process.env.MAX_CANDIDATES || 9_000);
-/* Official ranges and community lists get separate budgets, interleaved at the
-   end, so a 9 000-row community feed can never starve the always-fresh edge
-   samples (or the other way round). */
-const MAX_RANGE_CANDIDATES = Number(process.env.MAX_RANGE_CANDIDATES || 3_000);
 const MAX_FEED_CANDIDATES = Number(process.env.MAX_FEED_CANDIDATES || 6_000);
 /* Skip a full scan when no upstream list changed and the published snapshot is
    still younger than this. 0 disables the shortcut (`RELAY_FORCE_SCAN=1` too). */
@@ -816,7 +817,7 @@ export function sortRelays(list) {
  * arrives after verification — but stay /24-bounded); pass 2 relaxes the
  * country cap; pass 3 tops up with whatever remains, fastest first.
  */
-export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2, maxCountryShare = 0.35 } = {}) {
+export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2, maxCountryShare = 0.35, popularFloor = 15 } = {}) {
 	const sorted = sortRelays(alive);
 	const picked = [];
 	const used = new Set();
@@ -840,6 +841,13 @@ export function pickShortlist(alive, limit = MAX_FULL_VERIFY, { perSlash24 = 2, 
 		used.add(candidate);
 		picked.push(candidate);
 	};
+	/* Popular countries are verified first, however far they are from the runner. */
+	for (const cc of POPULAR_COUNTRIES) {
+		for (const candidate of sorted) {
+			if ((perCountry.get(cc) || 0) >= popularFloor) break;
+			if (countryOf(candidate) === cc) take(candidate, false);
+		}
+	}
 	for (const candidate of sorted) take(candidate, true);
 	for (const candidate of sorted) take(candidate, false);
 	for (const candidate of sorted) {
@@ -1054,51 +1062,34 @@ export async function resolveSeedA(host, { fetchImpl = fetch, timeoutMs = 5_000 
  * published `stats.json`, which is what lets `runCollection` skip a scan when
  * nothing new arrived (the feeds only refresh every 2–12 hours).
  */
-async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources = [] }) {
+export async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources = [] }) {
 	const previousHash = new Map();
 	for (const prev of Array.isArray(previousSources) ? previousSources : []) {
 		if (prev?.url && prev?.hash) previousHash.set(String(prev.url), String(prev.hash));
 	}
 
-	const buckets = { feeds: [], ranges: [] };
+	const candidates = [];
 	const seen = new Set();
-	const add = (record, source, bucket = "feeds") => {
+	let droppedCloudflare = 0;
+	const add = (record) => {
 		if (!record?.host || !isIPv4(record.host)) return false;
+		/* A Worker cannot open a TCP socket to Cloudflare's own ranges, so such
+		   an address can never serve as a relay, however well it answers here. */
+		if (isCloudflareIp(record.host)) {
+			droppedCloudflare++;
+			return false;
+		}
 		const key = `${record.host}:${record.port}`;
-		if (seen.has(key)) return false;
-		if (buckets[bucket].length >= (bucket === "ranges" ? MAX_RANGE_CANDIDATES : MAX_FEED_CANDIDATES)) return false;
+		if (seen.has(key) || candidates.length >= Math.min(MAX_FEED_CANDIDATES, MAX_CANDIDATES)) return false;
 		seen.add(key);
-		buckets[bucket].push({ ...record, source });
+		candidates.push(record);
 		return true;
 	};
 
 	const sources = [];
-
-	/* 1) Free, official: Cloudflare's published ranges, sampled per /24. */
-	let ranges = [];
-	for (const source of CF_RANGE_SOURCES) {
-		try {
-			const body = await fetchText(source.url);
-			const parsed = source.kind === "cf_api" ? parseCfApiIps(JSON.parse(body)) : parseCidrList(body);
-			if (parsed.length) {
-				ranges = ranges.concat(parsed);
-				sources.push({ name: source.name, ok: true, cidrs: parsed.length });
-			} else {
-				sources.push({ name: source.name, ok: false, error: "empty" });
-			}
-		} catch (error) {
-			sources.push({ name: source.name, ok: false, error: String(error?.message || error) });
-		}
-	}
-	if (!ranges.length) {
-		ranges = parseCidrList(DEFAULT_CF_CIDRS.join("\n"));
-		sources.push({ name: "builtin_ranges", ok: true, cidrs: ranges.length });
-	}
-	let rangeAdded = 0;
-	for (const host of expandCfRanges(ranges, { max: MAX_RANGE_CANDIDATES })) {
-		if (add({ host, port: 443 }, "cloudflare_ranges", "ranges")) rangeAdded++;
-	}
-	sources.push({ name: "cloudflare_ranges", ok: rangeAdded > 0, relays: rangeAdded });
+	/* Lists are queued first and merged at the end, one row from each in turn:
+	   first-come-first-served let one 9 000-row list take the whole budget. */
+	const queues = [];
 
 	/* 2) Carry forward the last healthy snapshot (never lose a good relay). */
 	if (carryForwardUrl) {
@@ -1106,7 +1097,7 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 			const body = await fetchText(carryForwardUrl);
 			const rows = parseRelayFeed(body);
 			let kept = 0;
-			for (const row of rows) if (add(row, "carry_forward")) kept++;
+			for (const row of rows) if (add({ ...row, source: "carry_forward" })) kept++;
 			sources.push({ name: "carry_forward", ok: true, relays: rows.length, added: kept });
 		} catch (error) {
 			sources.push({ name: "carry_forward", ok: false, error: String(error?.message || error) });
@@ -1118,7 +1109,7 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 	for (const seed of SEED_DOMAINS) {
 		const ips = await resolveSeedA(seed.host);
 		let added = 0;
-		for (const host of ips) if (add({ host, port: seed.port || 443 }, `seed:${seed.host}`)) added++;
+		for (const host of ips) if (add({ host, port: seed.port || 443, source: `seed:${seed.host}` })) added++;
 		sources.push({ name: `seed:${seed.host}`, ok: ips.length > 0, resolved: ips.length, added });
 	}
 
@@ -1146,29 +1137,51 @@ async function gatherCandidates({ carryForwardUrl, extraFeeds, previousSources =
 			}
 			const changed = previousHash.get(url) !== fetched.hash;
 			const rows = parseRelayFeed(fetched.body, { countryHint });
-			let added = 0;
-			for (const row of rows) if (add(row, feed.name)) added++;
-			sources.push({
+			const source = {
 				name: feed.name,
 				url,
 				ok: rows.length > 0,
 				relays: rows.length,
-				added,
+				added: 0,
 				hash: fetched.hash,
 				changed,
 				cadence_hours: feed.cadence_hours ?? null,
-			});
+			};
+			sources.push(source);
+			queues.push({ source, rows: interleaveByCountry(rows), next: 0 });
 		}
 	}
 
-	/* Interleave the two budgets so the stage-2 shortlist (fastest first) can
-	   draw from both kinds of relay instead of only one of them. */
-	const candidates = [];
-	for (let i = 0; i < Math.max(buckets.feeds.length, buckets.ranges.length); i++) {
-		if (i < buckets.feeds.length) candidates.push(buckets.feeds[i]);
-		if (i < buckets.ranges.length) candidates.push(buckets.ranges[i]);
+	let pending = true;
+	while (pending && candidates.length < Math.min(MAX_FEED_CANDIDATES, MAX_CANDIDATES)) {
+		pending = false;
+		for (const queue of queues) {
+			/* One accepted row per turn; rejected rows do not cost a turn. */
+			while (queue.next < queue.rows.length) {
+				pending = true;
+				const row = queue.rows[queue.next++];
+				if (add({ ...row, source: queue.source.name })) {
+					queue.source.added++;
+					break;
+				}
+			}
+		}
 	}
-	return { candidates: candidates.slice(0, MAX_CANDIDATES), sources, feedCandidates: buckets.feeds.length, rangeCandidates: buckets.ranges.length };
+	return { candidates, sources, droppedCloudflare };
+}
+
+/** Reorder one list so every declared country appears early, not only the biggest. */
+export function interleaveByCountry(rows) {
+	const groups = new Map();
+	for (const row of rows) {
+		const key = row.country || "UNK";
+		if (!groups.has(key)) groups.set(key, []);
+		groups.get(key).push(row);
+	}
+	const lists = [...groups.values()];
+	const out = [];
+	for (let i = 0; out.length < rows.length; i++) for (const list of lists) if (i < list.length) out.push(list[i]);
+	return out;
 }
 
 async function pool(items, concurrency, worker, deadline) {
@@ -1215,10 +1228,10 @@ export async function runCollection({
 	   hashes: when every list is unchanged and the snapshot is still fresh, stop
 	   here and keep the published feed untouched. */
 	const previousStats = await fetchJson(statsUrl);
-	const { candidates, sources, feedCandidates, rangeCandidates } = await gatherCandidates({
+	const { candidates, sources, droppedCloudflare } = await gatherCandidates({
 		carryForwardUrl,
 		extraFeeds,
-		previousSources: previousStats?.sources,
+		previousSources: previousStats?.collector_version === COLLECTOR_VERSION ? previousStats.sources : [],
 	});
 	const byFeed = new Map();
 	for (const src of sources.filter((item) => item.url)) {
@@ -1233,7 +1246,7 @@ export async function runCollection({
 		byFeed.set(src.name, bucket);
 	}
 	console.log(
-		`[relays] Candidates: ${candidates.length} (${feedCandidates} from lists · ${rangeCandidates} from Cloudflare ranges) ` +
+		`[relays] Candidates: ${candidates.length} (${droppedCloudflare} Cloudflare-owned addresses dropped) ` +
 			[...byFeed.entries()]
 				.map(([name, bucket]) => `${name}:${bucket.ok}ok/${bucket.fail}fail+${bucket.added}${bucket.changed ? "/new" : ""}`)
 				.join(" ")
@@ -1388,8 +1401,8 @@ export async function runCollection({
 		updated_at: new Date().toISOString(),
 		duration_sec: Number(((Date.now() - startedAt.getTime()) / 1000).toFixed(1)),
 		candidates_total: candidates.length,
-		candidates_from_lists: feedCandidates,
-		candidates_from_ranges: rangeCandidates,
+		collector_version: COLLECTOR_VERSION,
+		candidates_dropped_cloudflare: droppedCloudflare,
 		relay_alive: alive.length,
 		full_verified: verified.length,
 		published: published.length,
