@@ -1,0 +1,422 @@
+{
+  "updated_at": "2027-01-02T13:40:14.794Z",
+  "duration_sec": 115.5,
+  "candidates_total": 6000,
+  "collector_version": 2,
+  "candidates_dropped_cloudflare": 0,
+  "relay_alive": 3823,
+  "full_verified": 554,
+  "published": 395,
+  "sites": [
+    {
+      "id": "chatgpt",
+      "host": "chatgpt.com",
+      "route": "relay",
+      "required": true
+    },
+    {
+      "id": "claude",
+      "host": "claude.ai",
+      "route": "direct",
+      "required": false
+    },
+    {
+      "id": "whoer",
+      "host": "whoer.com",
+      "route": "relay",
+      "required": false
+    },
+    {
+      "id": "cloudflare",
+      "host": "cloudflare.com",
+      "route": "relay",
+      "required": false
+    },
+    {
+      "id": "gemini",
+      "host": "gemini.google.com",
+      "route": "direct",
+      "required": true
+    },
+    {
+      "id": "google",
+      "host": "www.google.com",
+      "route": "direct",
+      "required": true
+    },
+    {
+      "id": "youtube",
+      "host": "www.youtube.com",
+      "route": "direct",
+      "required": true
+    },
+    {
+      "id": "github",
+      "host": "github.com",
+      "route": "direct",
+      "required": true
+    }
+  ],
+  "publish_rule": "the REQUIRED relay-route site (ChatGPT) must reach its zone edge through the relay (full GET ok, or — when the zone challenges datacenter probes with 403/429+cf-ray — the edge /cdn-cgi/trace answers for that SNI; such relays list the site in probe_challenged_sites); Claude, Cloudflare and whoer are advisory (required:false — probed and recorded, never block publication); direct-route sites are recorded per relay (verdicts below) and preferred by the panel at pick time, Gemini first",
+  "stage2_site_detail": {
+    "chatgpt": {
+      "ok": 560,
+      "ERR_TLS_CERT_ALTNAME_INVALID": 4,
+      "blocked": 24,
+      "ERR_SSL_TLSV1_UNRECOGNIZED_NAME": 2,
+      "timeout": 2,
+      "zone_trace": 8
+    },
+    "whoer": {
+      "zone_trace": 55,
+      "ok": 482,
+      "blocked": 54,
+      "ERR_TLS_CERT_ALTNAME_INVALID": 4,
+      "http_521": 2,
+      "CERT_HAS_EXPIRED": 1,
+      "timeout": 2
+    },
+    "cloudflare": {
+      "ok": 596,
+      "CERT_HAS_EXPIRED": 1,
+      "timeout": 2,
+      "ERR_TLS_CERT_ALTNAME_INVALID": 1
+    }
+  },
+  "probe_challenged": {
+    "chatgpt": 5,
+    "whoer": 76
+  },
+  "direct_route": {
+    "checked": 5,
+    "verified": [
+      "github",
+      "google",
+      "gemini",
+      "youtube"
+    ],
+    "unverified": [
+      {
+        "id": "claude",
+        "reason": "blocked",
+        "status": 403
+      }
+    ],
+    "verdicts": {
+      "github": {
+        "ok": true,
+        "status": 200,
+        "reason": "ok",
+        "latency_ms": 66,
+        "checked": true
+      },
+      "google": {
+        "ok": true,
+        "status": 200,
+        "reason": "ok",
+        "latency_ms": 121,
+        "checked": true
+      },
+      "gemini": {
+        "ok": true,
+        "status": 200,
+        "reason": "ok",
+        "latency_ms": 125,
+        "checked": true
+      },
+      "youtube": {
+        "ok": true,
+        "status": 200,
+        "reason": "ok",
+        "latency_ms": 137,
+        "checked": true
+      },
+      "claude": {
+        "ok": false,
+        "status": 403,
+        "reason": "blocked",
+        "latency_ms": 29,
+        "checked": true
+      }
+    }
+  },
+  "sites_ok": {
+    "chatgpt": 395,
+    "claude": 0,
+    "whoer": 356,
+    "cloudflare": 394,
+    "gemini": 395,
+    "google": 395,
+    "youtube": 395,
+    "github": 395
+  },
+  "all_sites_ok": 395,
+  "latency_ms": {
+    "min": 55,
+    "median": 467,
+    "max": 1916
+  },
+  "countries_count": 21,
+  "unknown_country": 0,
+  "popular_coverage": {
+    "US": 60,
+    "DE": 15,
+    "FR": 13,
+    "GB": 25,
+    "NL": 15,
+    "SE": 12,
+    "PL": 11,
+    "ES": 15,
+    "IT": 11,
+    "CH": 14,
+    "FI": 15,
+    "CA": 60,
+    "JP": 15,
+    "KR": 14,
+    "SG": 15,
+    "HK": 0,
+    "TW": 14,
+    "IN": 15,
+    "AU": 14,
+    "BR": 12,
+    "TR": 15,
+    "AE": 15
+  },
+  "countries": {
+    "US": 60,
+    "CA": 60,
+    "TR": 15,
+    "DE": 15,
+    "GB": 25,
+    "FR": 13,
+    "CH": 14,
+    "IT": 11,
+    "ES": 15,
+    "PL": 11,
+    "NL": 15,
+    "FI": 15,
+    "SE": 12,
+    "BR": 12,
+    "JP": 15,
+    "AU": 14,
+    "KR": 14,
+    "TW": 14,
+    "AE": 15,
+    "IN": 15,
+    "SG": 15
+  },
+  "sources": [
+    {
+      "name": "carry_forward",
+      "ok": true,
+      "relays": 413,
+      "added": 413
+    },
+    {
+      "name": "seed:bpb.yousef.isegaro.com",
+      "ok": true,
+      "resolved": 100,
+      "added": 98
+    },
+    {
+      "name": "ym_cfip_relay",
+      "url": "https://raw.githubusercontent.com/YiMing918/ym-cfip/main/data/relay.txt",
+      "ok": true,
+      "relays": 10603,
+      "added": 4973,
+      "hash": "0110c5143689ee5a",
+      "changed": true,
+      "cadence_hours": 2
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/DE-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 7,
+      "hash": "7b2c59150ecfb9b3",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/FR-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 7,
+      "hash": "867e427db9b16f2e",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/GB-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "c9bc651f4492daae",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/NL-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "0e0f7646111919fe",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/SE-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "5e3b553f87996f7f",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/PL-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "e409574c095e1817",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/FI-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "b19fa86408704f49",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/LV-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "cbb5284d193d089a",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/CH-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "c17efc7908ba2050",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/CA-TOP10.txt",
+      "ok": true,
+      "relays": 8,
+      "added": 8,
+      "hash": "c9fbebeaa2adf2c1",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/US-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 8,
+      "hash": "a308dc287948942f",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/JP-TOP10.txt",
+      "ok": true,
+      "relays": 9,
+      "added": 7,
+      "hash": "e261bc425bb4294e",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/SG-TOP10.txt",
+      "ok": true,
+      "relays": 10,
+      "added": 10,
+      "hash": "68860ac4fc4bfb98",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/HK-TOP10.txt",
+      "ok": true,
+      "relays": 1,
+      "added": 1,
+      "hash": "8ab59418a7449a00",
+      "changed": false,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/KR-TOP10.txt",
+      "ok": true,
+      "relays": 5,
+      "added": 5,
+      "hash": "6ca37a912354c6bc",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/TW-TOP10.txt",
+      "ok": true,
+      "relays": 1,
+      "added": 0,
+      "hash": "c95b17a5228c78ef",
+      "changed": false,
+      "cadence_hours": 4
+    },
+    {
+      "name": "wanwushequ_proxyip",
+      "url": "https://raw.githubusercontent.com/wanwushequ/ProxyIP/main/IN-TOP10.txt",
+      "ok": true,
+      "relays": 4,
+      "added": 4,
+      "hash": "634553fb71376f34",
+      "changed": true,
+      "cadence_hours": 4
+    },
+    {
+      "name": "xgonce_proxyip",
+      "url": "https://raw.githubusercontent.com/xgonce/Cloudflare_IP/main/result.csv",
+      "ok": true,
+      "relays": 609,
+      "added": 381,
+      "hash": "02a88ccb52bd31ca",
+      "changed": true,
+      "cadence_hours": 8
+    },
+    {
+      "name": "wwuyi123_proxyip",
+      "url": "https://raw.githubusercontent.com/Wwuyi123/CF-Proxyip/main/proxyip.txt",
+      "ok": true,
+      "relays": 8,
+      "added": 8,
+      "hash": "b7f2c1bde37be0d2",
+      "changed": false,
+      "cadence_hours": 12
+    }
+  ]
+}
